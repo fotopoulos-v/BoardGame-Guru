@@ -11,8 +11,8 @@ import json
 import faiss
 import numpy as np
 from sentence_transformers import SentenceTransformer
-from datetime import datetime, timezone
-import json
+from datetime import datetime, timezone, timedelta
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from pathlib import Path
 
 
@@ -25,8 +25,7 @@ st.set_page_config(
     page_icon="assets/images/guru_logo.png",  
     layout="centered"
 )
-DATA_DIR = "data"
-os.makedirs(DATA_DIR, exist_ok=True)
+EMBEDDING_MODEL_NAME = "all-MiniLM-L6-v2"
 
 
 
@@ -202,6 +201,7 @@ with col2:
     st.markdown("<h1 style='color:#FAFAFA; margin-top: 15px;'>BoardGame Guru</h1>", unsafe_allow_html=True)
 
 st.write("Upload board game rulebooks in PDF format and ask questions about the rules!")
+st.caption("📘 English only: please upload English rulebooks and ask your questions in English.")
 
 
 # ---------------------------
@@ -236,13 +236,11 @@ with st.sidebar:
         st.session_state.file_uploader_key += 1
         st.session_state.pdfs_processed = False
         st.session_state.processing_pdfs = False
-        st.session_state.pop("model", None)
         st.session_state.pop("index", None)
-        st.session_state.pop("embeddings", None)
         st.session_state.pop("all_chunks", None)
         st.session_state.pop("pdf_messages", None)
-        st.cache_data.clear()
-        st.cache_resource.clear()
+        st.session_state.pop("pdf_warnings", None)
+        # Caches are shared by every user of the app, so they are not cleared here.
         st.rerun()
 
 # ---------------------------
@@ -380,204 +378,222 @@ with st.sidebar:
     # Progress bar with percentage label
     st.progress(used_percentage, text=f"{used_percentage*100:.1f}%")
 
-    # Add note about reset time
-    st.markdown(
-        "<p style='color:#FCF2D9; font-size:14px;'>ℹ️ Token usage resets every day at 02:00 (Greece local time, UTC+2)</p>",
-        unsafe_allow_html=True
-)
-
-print("Working directory:", Path.cwd())
-
-
-def _extract_response_text(result):
-    if "output_text" in result and result["output_text"]:
-        return result["output_text"].strip()
-
-    if "choices" in result:
-        for choice in result["choices"]:
-            content = choice.get("message", {}).get("content")
-            if content:
-                return content.strip()
-
-    if "output" in result and len(result["output"]) > 0:
-        for item in result["output"]:
-            if "content" in item:
-                for c in item["content"]:
-                    if c.get("type") == "output_text" and c.get("text"):
-                        return c["text"].strip()
-
-    return None
-
-def groq_generate(prompt, max_tokens=250, temperature=0):
-    if not GROQ_API_KEY:
-        return "❌ Groq API key is missing. Add groq.api_key in Streamlit secrets or set GROQ_API_KEY."
-
-    headers = {
-        "Authorization": f"Bearer {GROQ_API_KEY}",
-        "Content-Type": "application/json"
-    }
-    payload = {
-        "model": GROQ_MODEL,
-        "input": prompt,
-        "max_output_tokens": max_tokens,
-        "temperature": temperature
-    }
-
+    # Note about reset time: the counter resets at midnight UTC, which is 02:00 in Greek
+    # winter time (UTC+2) and 03:00 in Greek summer time (UTC+3).
     try:
-        response = requests.post(GROQ_API_URL, headers=headers, data=json.dumps(payload))
-        
-        # Handle known API limits and errors gracefully
-        if response.status_code == 429:
+        next_reset_utc = datetime.combine(
+            datetime.now(timezone.utc).date() + timedelta(days=1), datetime.min.time(), tzinfo=timezone.utc
+        )
+        reset_local = next_reset_utc.astimezone(ZoneInfo("Europe/Athens")).strftime("%H:%M")
+        reset_note = f"ℹ️ Token usage resets every day at 00:00 UTC ({reset_local} Greek time)"
+    except ZoneInfoNotFoundError:
+        reset_note = "ℹ️ Token usage resets every day at 00:00 UTC"
+    st.markdown(f"<p style='color:#FCF2D9; font-size:14px;'>{reset_note}</p>", unsafe_allow_html=True)
+
+
+
+REQUEST_TIMEOUT = 90  # seconds
+HISTORY_TURNS = 2  # previous question/answer pairs sent along for follow-up questions
+TOP_K = 10  # rulebook chunks sent to the model per question
+
+
+def _sse_events(response):
+    """Yield parsed JSON payloads from a server-sent-events (streaming) response."""
+    for raw_line in response.iter_lines():
+        if not raw_line:
+            continue
+        line = raw_line.decode("utf-8", errors="replace")
+        if not line.startswith("data:"):
+            continue
+        data = line[5:].strip()
+        if not data or data == "[DONE]":
+            continue
+        try:
+            yield json.loads(data)
+        except json.JSONDecodeError:
+            continue
+
+
+def _http_error_message(provider, response):
+    code = response.status_code
+    if code == 429:
+        if provider == "Groq":
             return (
                 "⚠️ The model usage limit has been reached. "
                 "Please try again in a few minutes. If the day limit has been reached, try again tomorrow."
             )
-
-        elif response.status_code == 413:
-            return (
-                "⚠️ This question produced a request that was too large for the model. "
-                "Please try a shorter question or upload a smaller set of PDFs."
-            )
-
-        elif response.status_code == 400:
-            return (
-                "⚠️ The model could not process your request."
-                "This can happen if the question is too long."
-                "Try rephrasing or shortening your question."
-            )
-
-        elif response.status_code != 200:
-            return f"❌ API Error ({response.status_code}): {response.text}"
-
-        result = response.json()
-
-        # --- Track daily tokens (based on response headers) ---
-        # Calculate tokens used from Groq headers
-        limit_tokens = int(response.headers.get("x-ratelimit-limit-tokens", 0))
-        remaining_tokens = int(response.headers.get("x-ratelimit-remaining-tokens", 0))
-        used_tokens = limit_tokens - remaining_tokens
-
-        # Load global count, add this request's tokens, save
-        current_tokens = load_daily_tokens() + used_tokens
-        save_daily_tokens(current_tokens)
+        return f"⚠️ {provider} rate limit reached. Please try again shortly."
+    if code in (400, 413):
+        return (
+            f"⚠️ {provider} could not process this request, usually because it is too large. "
+            "Try a shorter question or process fewer PDFs."
+        )
+    return f"❌ API Error ({code}): {response.text[:500]}"
 
 
-        parsed_text = _extract_response_text(result)
-        if parsed_text:
-            return parsed_text
+def _record_groq_usage(usage):
+    """Add the tokens one Groq response used to the daily counter."""
+    if not usage:
+        return
+    used = usage.get("total_tokens") or (usage.get("input_tokens", 0) + usage.get("output_tokens", 0))
+    if used:
+        save_daily_tokens(load_daily_tokens() + int(used))
 
-        return "⚠️ Unexpected response format from Groq. Please try again."
 
-    except requests.exceptions.RequestException as e:
-        return f"❌ Network error while contacting Groq API: {e}"
-
-
-def openai_generate(prompt, max_tokens=250, temperature=0):
-    if not OPENAI_API_KEY:
-        return "❌ OpenAI API key is missing. Add openai.api_key in Streamlit secrets or set OPENAI_API_KEY."
-
-    headers = {
-        "Authorization": f"Bearer {OPENAI_API_KEY}",
-        "Content-Type": "application/json"
-    }
+def _stream_responses_api(provider, url, api_key, model, prompt, max_tokens, temperature, track_usage=False):
+    """Stream text from an OpenAI-style Responses API (used by both Groq and OpenAI)."""
+    headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
     payload = {
-        "model": OPENAI_MODEL,
+        "model": model,
         "input": prompt,
         "max_output_tokens": max_tokens,
-        "temperature": temperature
+        "temperature": temperature,
+        "stream": True,
     }
-
     try:
-        response = requests.post(OPENAI_API_URL, headers=headers, data=json.dumps(payload))
+        with requests.post(url, headers=headers, json=payload, stream=True, timeout=REQUEST_TIMEOUT) as response:
+            if response.status_code != 200:
+                yield _http_error_message(provider, response)
+                return
 
-        if response.status_code == 429:
-            return "⚠️ OpenAI rate limit reached. Please try again shortly."
+            got_text = False
+            for event in _sse_events(response):
+                event_type = event.get("type", "")
+                if event_type == "response.output_text.delta":
+                    delta = event.get("delta")
+                    if delta:
+                        got_text = True
+                        yield delta
+                elif event_type in ("response.completed", "response.incomplete"):
+                    if track_usage:
+                        _record_groq_usage(event.get("response", {}).get("usage"))
+                elif event_type in ("error", "response.failed"):
+                    if not got_text:
+                        yield f"⚠️ {provider} reported an error while answering. Please try again."
+                    return
 
-        if response.status_code in (400, 413):
-            return (
-                "⚠️ The request is too large for the selected OpenAI model. "
-                "Try a shorter question or process fewer PDFs."
-            )
-
-        if response.status_code != 200:
-            return f"❌ API Error ({response.status_code}): {response.text}"
-
-        result = response.json()
-        parsed_text = _extract_response_text(result)
-        if parsed_text:
-            return parsed_text
-
-        return "⚠️ Unexpected response format from OpenAI. Please try again."
+            if not got_text:
+                yield f"⚠️ Unexpected response format from {provider}. Please try again."
 
     except requests.exceptions.RequestException as e:
-        return f"❌ Network error while contacting OpenAI API: {e}"
+        yield f"❌ Network error while contacting {provider} ({type(e).__name__}). Please try again."
 
 
-def _extract_gemini_response_text(result):
-    candidates = result.get("candidates", [])
-    for candidate in candidates:
-        parts = candidate.get("content", {}).get("parts", [])
-        text_parts = [part.get("text", "") for part in parts if part.get("text")]
-        if text_parts:
-            return "\n".join(text_parts).strip()
-    return None
+def groq_stream(prompt, max_tokens=250, temperature=0):
+    if not GROQ_API_KEY:
+        yield "❌ Groq API key is missing. Add groq.api_key in Streamlit secrets or set GROQ_API_KEY."
+        return
+    yield from _stream_responses_api(
+        "Groq", GROQ_API_URL, GROQ_API_KEY, GROQ_MODEL, prompt, max_tokens, temperature, track_usage=True
+    )
 
 
-def gemini_generate(prompt, max_tokens=250, temperature=0):
+def openai_stream(prompt, max_tokens=250, temperature=0):
+    if not OPENAI_API_KEY:
+        yield "❌ OpenAI API key is missing. Add openai.api_key in Streamlit secrets or set OPENAI_API_KEY."
+        return
+    yield from _stream_responses_api(
+        "OpenAI", OPENAI_API_URL, OPENAI_API_KEY, OPENAI_MODEL, prompt, max_tokens, temperature
+    )
+
+
+def gemini_stream(prompt, max_tokens=250, temperature=0):
     if not GEMINI_API_KEY:
-        return "❌ Gemini API key is missing. Add gemini.api_key in Streamlit secrets or set GEMINI_API_KEY."
+        yield "❌ Gemini API key is missing. Add gemini.api_key in Streamlit secrets or set GEMINI_API_KEY."
+        return
 
-    url = f"{GEMINI_API_URL}{GEMINI_MODEL}:generateContent?key={GEMINI_API_KEY}"
-    headers = {"Content-Type": "application/json"}
+    # The key goes in a header, not the URL, so it can never appear in an error message.
+    url = f"{GEMINI_API_URL}{GEMINI_MODEL}:streamGenerateContent?alt=sse"
+    headers = {"Content-Type": "application/json", "x-goog-api-key": GEMINI_API_KEY}
     payload = {
         "contents": [{"role": "user", "parts": [{"text": prompt}]}],
-        "generationConfig": {
-            "temperature": temperature,
-            "maxOutputTokens": max_tokens,
-        },
+        "generationConfig": {"temperature": temperature, "maxOutputTokens": max_tokens},
     }
-
     try:
-        response = requests.post(url, headers=headers, data=json.dumps(payload), timeout=90)
+        with requests.post(url, headers=headers, json=payload, stream=True, timeout=REQUEST_TIMEOUT) as response:
+            if response.status_code != 200:
+                yield _http_error_message("Gemini", response)
+                return
 
-        if response.status_code == 429:
-            return "⚠️ Gemini rate limit reached. Please try again shortly."
+            got_text = False
+            for event in _sse_events(response):
+                for candidate in event.get("candidates", []):
+                    for part in candidate.get("content", {}).get("parts", []):
+                        if part.get("text") and not part.get("thought"):
+                            got_text = True
+                            yield part["text"]
 
-        if response.status_code in (400, 413):
-            return (
-                "⚠️ The request is too large for the selected Gemini model. "
-                "Try a shorter question or process fewer PDFs."
-            )
-
-        if response.status_code != 200:
-            return f"❌ API Error ({response.status_code}): {response.text}"
-
-        result = response.json()
-        parsed_text = _extract_gemini_response_text(result)
-        if parsed_text:
-            return parsed_text
-
-        return "⚠️ Unexpected response format from Gemini. Please try again."
+            if not got_text:
+                yield "⚠️ Unexpected response format from Gemini. Please try again."
 
     except requests.exceptions.RequestException as e:
-        return f"❌ Network error while contacting Gemini API: {e}"
+        yield f"❌ Network error while contacting Gemini ({type(e).__name__}). Please try again."
 
 
-def llm_generate(prompt, max_tokens=250, temperature=0):
+def llm_stream(prompt, max_tokens=250, temperature=0):
     if st.session_state.llm_provider == "OpenAI":
-        return openai_generate(prompt, max_tokens=max_tokens, temperature=temperature)
+        return openai_stream(prompt, max_tokens=max_tokens, temperature=temperature)
     if st.session_state.llm_provider == "Gemini":
-        return gemini_generate(prompt, max_tokens=max_tokens, temperature=temperature)
-    return groq_generate(prompt, max_tokens=max_tokens, temperature=temperature)
+        return gemini_stream(prompt, max_tokens=max_tokens, temperature=temperature)
+    return groq_stream(prompt, max_tokens=max_tokens, temperature=temperature)
 
 
-def _rag_generate(query):
-    """Run RAG retrieval and build an answer via selected provider."""
-    query_vec = st.session_state.model.encode([query], convert_to_numpy=True)
-    top_k = 10
-    distances, idxs = st.session_state.index.search(query_vec, top_k)
-    retrieved_chunks = [st.session_state.all_chunks[i] for i in idxs[0]]
-    retrieved_text = "\n\n".join(retrieved_chunks)
+def _is_error_message(text):
+    return text.startswith(("⚠️", "❌"))
+
+
+def _recent_history(history):
+    """Format the last few question/answer pairs so follow-up questions keep their context."""
+    lines = []
+    for msg in history[-2 * HISTORY_TURNS:]:
+        content = msg["content"]
+        if msg["role"] == "assistant" and _is_error_message(content):
+            continue
+        if len(content) > 600:
+            content = content[:600] + "…"
+        speaker = "User" if msg["role"] == "user" else "Guru"
+        lines.append(f"{speaker}: {content}")
+    return "\n".join(lines)
+
+
+def _retrieve_chunks(query, history):
+    """Find the most relevant chunks for the question.
+
+    Most come from the question alone; the rest come from the question combined with the
+    previous one, so a follow-up like "and with 2 players?" still finds the right section.
+    """
+    model = load_embedding_model()
+    index = st.session_state.index
+    k = min(TOP_K, index.ntotal)
+
+    query_vec = model.encode([query], convert_to_numpy=True, normalize_embeddings=True)
+    _, idxs = index.search(query_vec, k)
+    ordered = list(idxs[0])
+
+    previous_questions = [m["content"] for m in history if m["role"] == "user"]
+    if previous_questions:
+        ordered = ordered[: max(k - 3, 1)]
+        combined = f"{previous_questions[-1]}\n{query}"
+        combined_vec = model.encode([combined], convert_to_numpy=True, normalize_embeddings=True)
+        _, combined_idxs = index.search(combined_vec, k)
+        for i in combined_idxs[0]:
+            if len(ordered) >= k:
+                break
+            if i not in ordered:
+                ordered.append(i)
+
+    return [st.session_state.all_chunks[i] for i in ordered if i >= 0]
+
+
+def _rag_stream(query, history):
+    """Run RAG retrieval and stream an answer from the selected provider."""
+    retrieved_text = "\n\n".join(_retrieve_chunks(query, history))
+
+    conversation = _recent_history(history)
+    conversation_block = (
+        f"\nRecent conversation (use it only to understand what the question refers to):\n{conversation}\n"
+        if conversation else ""
+    )
 
     prompt = f"""
 You are a board game rules expert.
@@ -585,13 +601,13 @@ You are a board game rules expert.
 Here are the most relevant excerpts from the rulebook:
 
 {retrieved_text}
-
+{conversation_block}
 Question: {query}
 
-Answer clearly and concisely, based only on the rulebook.
-If the answer isn't found, say: "That information is not found somewhere in the rulebook."
+Answer clearly and concisely, based only on the rulebook excerpts.
+If the answer isn't found, say: "That information is not found in the rulebook."
 """
-    return llm_generate(prompt, max_tokens=3000, temperature=0.3)
+    return llm_stream(prompt, max_tokens=3000, temperature=0.3)
 
 
 @st.fragment
@@ -603,20 +619,32 @@ def chat_ui():
 
     # Generate only when the last message is from the user
     if st.session_state.messages and st.session_state.messages[-1]["role"] == "user":
+        question = st.session_state.messages[-1]["content"]
+        history = st.session_state.messages[:-1]
         with st.chat_message("assistant"):
             with st.spinner("Meditating..."):
-                answer = _rag_generate(st.session_state.messages[-1]["content"])
-                st.write(answer)
+                stream = _rag_stream(question, history)
+                first_piece = next(stream, "")
+            answer = st.write_stream(_prepend(first_piece, stream))
+        if not isinstance(answer, str):
+            answer = "".join(str(part) for part in answer)
         st.session_state.messages.append({"role": "assistant", "content": answer})
 
 
-@st.cache_data
+def _prepend(first, rest):
+    if first:
+        yield first
+    yield from rest
+
+
+@st.cache_data(show_spinner=False, max_entries=20, ttl=6 * 3600)
 def extract_pdf_texts(file_data):
+    """Return (file name, text, page count) for each PDF."""
     pdf_texts = []
     for file_name, file_content in file_data:
         reader = PdfReader(BytesIO(file_content))
         text = "\n".join(page.extract_text() or "" for page in reader.pages)
-        pdf_texts.append((file_name, text))
+        pdf_texts.append((file_name, text, len(reader.pages)))
     return pdf_texts
 
 
@@ -630,13 +658,26 @@ def chunk_text(text, chunk_size=1200, overlap=200):
     return chunks
 
 
-@st.cache_resource
-def build_faiss_index(chunks):
-    model = SentenceTransformer("all-MiniLM-L6-v2")
-    embeddings = model.encode(chunks, convert_to_numpy=True, show_progress_bar=False)
-    index = faiss.IndexFlatL2(embeddings.shape[1])
+@st.cache_resource(show_spinner=False)
+def load_embedding_model():
+    """Load the embedding model once per server, shared by all users."""
+    return SentenceTransformer(EMBEDDING_MODEL_NAME)
+
+
+@st.cache_data(show_spinner=False, max_entries=20, ttl=6 * 3600)
+def embed_chunks(chunks):
+    """Embed a tuple of chunks. Vectors are normalised so inner product = cosine similarity."""
+    model = load_embedding_model()
+    embeddings = model.encode(
+        list(chunks), convert_to_numpy=True, normalize_embeddings=True, show_progress_bar=False
+    )
+    return embeddings.astype("float32")
+
+
+def build_faiss_index(embeddings):
+    index = faiss.IndexFlatIP(embeddings.shape[1])
     index.add(embeddings)
-    return index, model, embeddings
+    return index
 
 
 
@@ -664,10 +705,7 @@ if st.button("⚙️ Process PDFs", disabled=st.session_state.processing_pdfs):
     current_files = [f.name for f in uploaded_files]
     if current_files != st.session_state.last_uploaded_files:
         st.session_state.messages = []
-        st.cache_data.clear()
-        st.cache_resource.clear()
         st.session_state.last_uploaded_files = current_files
-        # st.toast("🔄 New PDF(s) detected — cache and chat history cleared.", icon="🔁")
 
     st.session_state.processing_pdfs = True
 
@@ -679,23 +717,34 @@ if st.button("⚙️ Process PDFs", disabled=st.session_state.processing_pdfs):
 
         status_box.write("Splitting rulebook content into retrievable chunks...")
         all_chunks = []
-        for _name, text in pdf_texts:
-            chunks = chunk_text(text)
-            all_chunks.extend(chunks)
+        readable_files = 0
+        pdf_warnings = []
+        for name, text, num_pages in pdf_texts:
+            # Scanned rulebooks are images of pages: pypdf finds (almost) no text in them.
+            if len(text.strip()) < 20 * max(num_pages, 1):
+                pdf_warnings.append(
+                    f"⚠️ '{name}' contains no readable text (it is probably a scanned image) and was skipped."
+                )
+                continue
+            readable_files += 1
+            all_chunks.extend(chunk_text(text))
 
-        status_box.write("Building embeddings and FAISS index...")
-        index, model, embeddings = build_faiss_index(all_chunks)
+        if not all_chunks:
+            raise ValueError(
+                "None of the uploaded PDFs contain readable text. "
+                "Scanned rulebooks are not supported yet: please upload a PDF with selectable text."
+            )
 
-        st.session_state.index = index
-        st.session_state.model = model
-        st.session_state.embeddings = embeddings
+        status_box.write("Building embeddings and search index...")
+        embeddings = embed_chunks(tuple(all_chunks))
+        st.session_state.index = build_faiss_index(embeddings)
         st.session_state.all_chunks = all_chunks
         st.session_state.pdfs_processed = True
-        st.session_state.index_ready = True
 
         # ✅ Store messages only (don't display yet)
+        st.session_state.pdf_warnings = pdf_warnings
         st.session_state.pdf_messages = [
-            f"✅ Loaded {len(pdf_texts)} PDF(s) successfully",
+            f"✅ Loaded {readable_files} PDF(s) successfully",
             f"✅ Indexed {len(all_chunks)} text chunks for retrieval"
         ]
 
@@ -718,6 +767,8 @@ if not st.session_state.get("pdfs_processed", False):
 if "pdf_messages" in st.session_state:
     for msg in st.session_state.pdf_messages:
         st.success(msg)
+for msg in st.session_state.get("pdf_warnings", []):
+    st.warning(msg)
 
 
 

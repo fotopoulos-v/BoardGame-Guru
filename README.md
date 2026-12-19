@@ -26,9 +26,13 @@ If you enjoy it, consider showing your support - it helps keep the Guru online a
 
 ✅ Upload multiple board game rulebooks (PDFs)  
 ✅ Ask questions in natural English — no keywords needed  
+✅ Follow-up questions keep the context of the conversation  
+✅ Answers stream in as they are written  
 ✅ AI retrieves relevant passages using semantic search (FAISS + embeddings)  
 ✅ Clean, modern interface built with Streamlit  
 ✅ Free to use — no login required  
+
+> 📘 Currently English only: rulebooks and questions should be in English.
 
 ---
 
