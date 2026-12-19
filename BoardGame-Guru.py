@@ -5,8 +5,8 @@ import os
 import base64
 import time
 import streamlit as st
-from io import BytesIO
-from pypdf import PdfReader
+import guru_db
+import guru_text
 import requests
 import json
 import faiss
@@ -14,7 +14,6 @@ import numpy as np
 from sentence_transformers import SentenceTransformer
 from datetime import datetime, timezone, timedelta
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
-from pathlib import Path
 
 
 
@@ -347,23 +346,31 @@ with st.sidebar:
 # ---------------------------
 # Sidebar: Daily token usage
 # ---------------------------
-TOKEN_FILE = Path("daily_tokens.json")
-MAX_TOKENS_PER_DAY = 200_000  # free-tier limit
-def load_daily_tokens():
-    """Load current daily token count from JSON. Reset if date changed."""
-    today_str = datetime.now(timezone.utc).date().isoformat()
-    if TOKEN_FILE.exists():
-        data = json.loads(TOKEN_FILE.read_text())
-        if data.get("date") == today_str:
-            return data.get("tokens", 0)
-    # If file missing or date changed, start fresh
-    return 0
+DATABASE_URL = st.secrets.get("neon", {}).get("url") or os.getenv("NEON_URL", "")
+MAX_TOKENS_PER_DAY = 200_000  # Groq free-tier limit
 
-def save_daily_tokens(tokens):
-    """Save daily token count to JSON."""
-    today_str = datetime.now(timezone.utc).date().isoformat()
-    data = {"date": today_str, "tokens": tokens}
-    TOKEN_FILE.write_text(json.dumps(data))
+
+@st.cache_data(ttl=60, show_spinner=False)
+def load_daily_tokens():
+    """Groq tokens used today (UTC), or None if the database can't be reached."""
+    if not DATABASE_URL:
+        return None
+    try:
+        return guru_db.get_daily_tokens(DATABASE_URL, "Groq")
+    except Exception as e:
+        print(f"Could not read token usage: {type(e).__name__}")
+        return None
+
+
+def record_daily_tokens(tokens):
+    """Add one Groq request's tokens to today's total in the database."""
+    if not DATABASE_URL:
+        return
+    try:
+        guru_db.add_daily_tokens(DATABASE_URL, "Groq", tokens)
+        load_daily_tokens.clear()
+    except Exception as e:
+        print(f"Could not record token usage: {type(e).__name__}")
 
 
 with st.sidebar:
@@ -372,12 +379,12 @@ with st.sidebar:
     st.markdown("<div style='height:8px;'></div>", unsafe_allow_html=True)
     st.markdown("### 📊 Daily Token Usage")
 
-    # Load latest token count
     current_tokens = load_daily_tokens()
-    used_percentage = min(current_tokens / MAX_TOKENS_PER_DAY, 1.0)
-
-    # Progress bar with percentage label
-    st.progress(used_percentage, text=f"{used_percentage*100:.1f}%")
+    if current_tokens is None:
+        st.caption("Usage counter is unavailable right now.")
+    else:
+        used_percentage = min(current_tokens / MAX_TOKENS_PER_DAY, 1.0)
+        st.progress(used_percentage, text=f"{used_percentage*100:.1f}%")
 
     # Note about reset time: the counter resets at midnight UTC, which is 02:00 in Greek
     # winter time (UTC+2) and 03:00 in Greek summer time (UTC+3).
@@ -438,7 +445,7 @@ def _record_groq_usage(usage):
         return
     used = usage.get("total_tokens") or (usage.get("input_tokens", 0) + usage.get("output_tokens", 0))
     if used:
-        save_daily_tokens(load_daily_tokens() + int(used))
+        record_daily_tokens(int(used))
 
 
 def _stream_responses_api(provider, url, api_key, model, prompt, max_tokens, temperature, track_usage=False):
@@ -586,9 +593,16 @@ def _retrieve_chunks(query, history):
     return [st.session_state.all_chunks[i] for i in ordered if i >= 0]
 
 
+def _format_excerpts(chunks):
+    """Label each excerpt with its document and pages so the model can cite them."""
+    return "\n\n".join(
+        f"[{chunk['source']}, {guru_text.page_label(chunk)}]\n{chunk['text'].strip()}" for chunk in chunks
+    )
+
+
 def _rag_stream(query, history):
     """Run RAG retrieval and stream an answer from the selected provider."""
-    retrieved_text = "\n\n".join(_retrieve_chunks(query, history))
+    retrieved_text = _format_excerpts(_retrieve_chunks(query, history))
 
     conversation = _recent_history(history)
     conversation_block = (
@@ -599,13 +613,15 @@ def _rag_stream(query, history):
     prompt = f"""
 You are a board game rules expert.
 
-Here are the most relevant excerpts from the rulebook:
+Here are the most relevant excerpts from the rulebook. Each starts with [document, page]:
 
 {retrieved_text}
 {conversation_block}
 Question: {query}
 
 Answer clearly and concisely, based only on the rulebook excerpts.
+Cite the page each rule comes from, like (p. 12). If the excerpts come from more than one
+document, include the document name too, like (FAQ.pdf, p. 3).
 If the answer isn't found, say: "That information is not found in the rulebook."
 """
     return llm_stream(prompt, max_tokens=3000, temperature=0.3)
@@ -649,24 +665,9 @@ def _show_streamed_answer(first_piece, stream):
 
 
 @st.cache_data(show_spinner=False, max_entries=20, ttl=6 * 3600)
-def extract_pdf_texts(file_data):
-    """Return (file name, text, page count) for each PDF."""
-    pdf_texts = []
-    for file_name, file_content in file_data:
-        reader = PdfReader(BytesIO(file_content))
-        text = "\n".join(page.extract_text() or "" for page in reader.pages)
-        pdf_texts.append((file_name, text, len(reader.pages)))
-    return pdf_texts
-
-
-def chunk_text(text, chunk_size=1200, overlap=200):
-    chunks = []
-    start = 0
-    while start < len(text):
-        end = min(start + chunk_size, len(text))
-        chunks.append(text[start:end])
-        start += chunk_size - overlap
-    return chunks
+def extract_pdf_pages(file_data):
+    """Return (file name, list of page texts) for each PDF."""
+    return [(file_name, guru_text.extract_pages(content)) for file_name, content in file_data]
 
 
 @st.cache_resource(show_spinner=False)
@@ -724,21 +725,21 @@ if st.button("⚙️ Process PDFs", disabled=st.session_state.processing_pdfs):
     try:
         status_box.write("Reading and extracting text from uploaded PDFs...")
         file_data = tuple((f.name, f.getvalue()) for f in uploaded_files)
-        pdf_texts = extract_pdf_texts(file_data)
+        pdf_pages = extract_pdf_pages(file_data)
 
         status_box.write("Splitting rulebook content into retrievable chunks...")
         all_chunks = []
         readable_files = 0
         pdf_warnings = []
-        for name, text, num_pages in pdf_texts:
+        for name, pages in pdf_pages:
             # Scanned rulebooks are images of pages: pypdf finds (almost) no text in them.
-            if len(text.strip()) < 20 * max(num_pages, 1):
+            if guru_text.is_scanned(pages):
                 pdf_warnings.append(
                     f"⚠️ '{name}' contains no readable text (it is probably a scanned image) and was skipped."
                 )
                 continue
             readable_files += 1
-            all_chunks.extend(chunk_text(text))
+            all_chunks.extend({**chunk, "source": name} for chunk in guru_text.chunk_pages(pages))
 
         if not all_chunks:
             raise ValueError(
@@ -747,7 +748,7 @@ if st.button("⚙️ Process PDFs", disabled=st.session_state.processing_pdfs):
             )
 
         status_box.write("Building embeddings and search index...")
-        embeddings = embed_chunks(tuple(all_chunks))
+        embeddings = embed_chunks(tuple(chunk["text"] for chunk in all_chunks))
         st.session_state.index = build_faiss_index(embeddings)
         st.session_state.all_chunks = all_chunks
         st.session_state.pdfs_processed = True

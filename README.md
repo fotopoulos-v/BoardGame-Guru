@@ -76,3 +76,23 @@ Here’s what happens behind the scenes:
 | HTTP requests | Requests |
 
 
+
+---
+
+## 🗄️ Database setup (for maintainers)
+
+The app stores daily token usage, and in later versions the rulebook library, in a Neon Postgres database. Add its connection string to `.streamlit/secrets.toml` (and to the Streamlit Cloud secrets):
+
+```toml
+[neon]
+url = "postgresql://..."
+```
+
+Then, from the repository root:
+
+```bash
+python scripts/setup_db.py          # create or update the tables (safe to re-run)
+python scripts/load_bgg_games.py    # copy the BGG game list from BoardGame Scout's database
+```
+
+`load_bgg_games.py` reads `../BoardGame-Scout-APP/boardgames.db` by default; use `--download` to fetch Scout's latest GitHub release instead. Without a database the app still works, but the usage counter is hidden.
