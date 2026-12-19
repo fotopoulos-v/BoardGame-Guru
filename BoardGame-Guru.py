@@ -3,6 +3,7 @@ warnings.filterwarnings('ignore', message='.*torch.classes.*')
 warnings.filterwarnings('ignore', message='.*resume_download.*')
 import os
 import base64
+import time
 import streamlit as st
 from io import BytesIO
 from pypdf import PdfReader
@@ -625,16 +626,26 @@ def chat_ui():
             with st.spinner("Meditating..."):
                 stream = _rag_stream(question, history)
                 first_piece = next(stream, "")
-            answer = st.write_stream(_prepend(first_piece, stream))
-        if not isinstance(answer, str):
-            answer = "".join(str(part) for part in answer)
+            answer = _show_streamed_answer(first_piece, stream)
         st.session_state.messages.append({"role": "assistant", "content": answer})
 
 
-def _prepend(first, rest):
-    if first:
-        yield first
-    yield from rest
+def _show_streamed_answer(first_piece, stream):
+    """Show the answer as it arrives and return the full text.
+
+    Not st.write_stream: that function imports pyarrow, which fails to load on Streamlit Cloud.
+    """
+    placeholder = st.empty()
+    answer = first_piece
+    last_update = 0.0
+    for piece in stream:
+        answer += piece
+        now = time.monotonic()
+        if now - last_update > 0.05:  # redraw at most ~20 times a second
+            placeholder.markdown(answer + " ▌")
+            last_update = now
+    placeholder.markdown(answer)
+    return answer
 
 
 @st.cache_data(show_spinner=False, max_entries=20, ttl=6 * 3600)
