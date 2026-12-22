@@ -188,6 +188,15 @@ st.markdown(
     .st-key-usage_groq div[data-testid="stCaptionContainer"],
     .st-key-usage_gemini div[data-testid="stCaptionContainer"] { margin-bottom: 0 !important; }
 
+    /* Game image in the sidebar: centred, as large as the sidebar allows */
+    .st-key-sidebar_game div { width: 100% !important; }
+    .st-key-sidebar_game img {
+        display: block; margin: 0 auto; border-radius: 8px;
+        width: auto !important; height: auto !important; max-width: min(100%, 240px) !important; max-height: 240px;
+    }
+    /* No "fullscreen" button on images */
+    div[data-testid="stFullScreenFrame"]:has(div[data-testid="stImage"]) div[data-testid="stElementToolbar"] { display: none !important; }
+
     /* Less empty space above the main section */
     div[data-testid="stMainBlockContainer"] { padding-top: 1.5rem !important; }
     header[data-testid="stHeader"] { background: transparent !important; }
@@ -290,14 +299,39 @@ st.caption("📘 English only: rulebooks and questions should be in English.")
 # ---------------------------
 # Sidebar: Reset button & Game Name display
 # ---------------------------
+@st.cache_data(show_spinner=False, ttl=6 * 3600, max_entries=100)
+def _box_art(url):
+    """The game's full-size BGG image shrunk to 480 px: sharp in the sidebar, but about 60 KB
+    instead of up to several MB. None if it can't be loaded (the thumbnail is used instead)."""
+    if not url:
+        return None
+    try:
+        response = requests.get(url, timeout=8)
+        response.raise_for_status()
+        with Image.open(io.BytesIO(response.content)) as image:
+            if image.mode != "RGB":  # put transparent images on white, since JPEG has no transparency
+                rgba = image.convert("RGBA")
+                image = Image.new("RGB", rgba.size, "white")
+                image.paste(rgba, mask=rgba)
+            image.thumbnail((480, 480))
+            buffer = io.BytesIO()
+            image.save(buffer, format="JPEG", quality=88)
+        return buffer.getvalue()
+    except Exception as e:
+        print(f"Could not load box art: {type(e).__name__}")
+        return None
+
+
 with st.sidebar:
     active_game = st.session_state.active_game
     game_name = active_game["title"] if active_game else (
         st.session_state.get("loaded_name") or st.session_state.get("upload_game_name", ""))
-    if active_game and active_game.get("thumbnail"):
-        st.image(active_game["thumbnail"], width=80)
+    box_art = active_game and (_box_art(active_game.get("image")) or active_game.get("thumbnail"))
+    if box_art:
+        with st.container(key="sidebar_game"):  # centred and sized in the CSS
+            st.image(box_art)
     if game_name:
-        st.markdown(f"<h3 style='color:#FFB703; font-size:20px; margin-bottom: 2px !important; font-family:Comic Sans MS;'>{escape(game_name)}</h3>",
+        st.markdown(f"<h3 style='color:#FFB703; font-size:20px; text-align:center; margin-bottom: 2px !important; font-family:Comic Sans MS;'>{escape(game_name)}</h3>",
                     unsafe_allow_html=True)
     st.markdown("---")
     st.selectbox("Model Provider", AVAILABLE_PROVIDERS, key="llm_provider")
