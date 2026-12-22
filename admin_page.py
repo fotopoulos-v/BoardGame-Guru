@@ -1,0 +1,375 @@
+"""Admin page for the rulebook library, opened with ?admin in the app's address.
+
+Signs in with the password in the Streamlit secrets ([admin] password = "...").
+Adding a document processes the PDF once and stores its page texts, chunks and
+embeddings; the PDF itself is not kept.
+"""
+
+import hmac
+import time
+from collections import defaultdict
+from html import escape
+
+import streamlit as st
+
+import guru_cache
+import guru_library
+
+DEFAULT_TITLES = guru_library.DEFAULT_TITLES
+
+
+VIEW_ADD = "➕ Add a document"
+VIEW_LIBRARY = "📚 Library"
+SOURCE_HELP = (
+    "Where the PDF officially comes from. Users get this link, never the PDF. Use the publisher's page "
+    "if it is online. If the publisher has closed, use a BGG Files page for the game, or a Wayback Machine "
+    "(web.archive.org) snapshot of the publisher's rules or download page from before it closed. "
+    "The app labels BGG and archived links automatically. Leave it empty only if no public copy exists "
+    "anywhere: users then get the game's BGG page, and the document is marked ⚠️ here."
+)
+
+# Admin-only styles: the app's own CSS makes buttons and the upload box large, which
+# wastes space in the admin lists.
+COMPACT_CSS = """
+<style>
+div[data-testid="stVerticalBlock"] { gap: 0.45rem !important; }
+div[data-testid="stButton"] > button, div[data-testid="stFormSubmitButton"] > button,
+div[data-testid="stPopover"] button {
+    width: auto !important; height: auto !important; min-height: 30px !important;
+    padding: 2px 12px !important; font-size: 14px !important; transform: none !important;
+}
+div[data-testid="stFileUploader"] > section {
+    padding: 10px !important; min-height: 0 !important; font-size: 14px !important;
+}
+.admin-game { font-size: 16px; font-weight: 700; color: #FFB703; line-height: 1.3; cursor: help; }
+.admin-doc { font-size: 14px; line-height: 1.35; cursor: help; }
+.admin-doc small { color: #B9A9CC; }
+/* Streamlit gives text blocks a -1rem bottom margin that a paragraph's own margin normally
+   cancels; the game rows use plain lines, so reset it or the text sits low in the box. */
+div[class*="st-key-admin_game_"] div[data-testid="stMarkdownContainer"] { margin-bottom: 0 !important; }
+/* A little tighter inside each game's box */
+div[class*="st-key-admin_game_"] { padding: 6px 12px !important; }
+div[class*="st-key-admin_game_"] div[data-testid="stVerticalBlock"] { gap: 0.35rem !important; }
+/* ➕ Add and ✏️ Edit: side by side, exactly the same size (same widget, same rule) */
+div[class*="st-key-admin_game_"] div[data-testid="stButton"] > button {
+    width: 84px !important; min-width: 84px !important; max-width: 84px !important;
+    height: 30px !important; min-height: 30px !important;
+    padding: 0 6px !important; font-size: 13px !important; justify-content: center !important;
+}
+</style>
+"""
+
+
+def render(url):
+    st.markdown(COMPACT_CSS, unsafe_allow_html=True)
+    col_title, col_back = st.columns([3, 1], vertical_alignment="center")
+    col_title.markdown("<h3 style='color:#FAFAFA; margin:0;'>🛠️ Library admin</h3>", unsafe_allow_html=True)
+    col_back.markdown("[← Back to the app](/)")
+
+    if not url:
+        st.error("No database is configured. Add [neon] url to the Streamlit secrets.")
+        return
+    if not _signed_in():
+        return
+
+    col_view, col_out = st.columns([4, 1], vertical_alignment="center")
+    with col_view:
+        view = st.radio("View", [VIEW_ADD, VIEW_LIBRARY], horizontal=True,
+                        label_visibility="collapsed", key="admin_view", on_change=_close_edit)
+    with col_out:
+        if st.button("Sign out", key="admin_sign_out"):
+            st.session_state.pop("admin_ok", None)
+            st.rerun()
+
+    if view == VIEW_ADD:
+        _add_document(url)
+    elif st.session_state.get("admin_edit_game"):
+        _edit_page(url, st.session_state.admin_edit_game)
+    else:
+        _library(url)
+
+
+# ---------- Sign-in ----------
+
+def _signed_in():
+    if st.session_state.get("admin_ok"):
+        return True
+    password = st.secrets.get("admin", {}).get("password", "")
+    if not password:
+        st.error('The admin password is not set. Add [admin] password = "..." to the Streamlit secrets.')
+        return False
+    with st.form("admin_sign_in"):
+        attempt = st.text_input("Admin password", type="password")
+        submitted = st.form_submit_button("Sign in")
+    if submitted:
+        if hmac.compare_digest(attempt.encode(), password.encode()):
+            st.session_state.admin_ok = True
+            st.rerun()
+        time.sleep(2)  # slows down guessing
+        st.error("Wrong password.")
+    return False
+
+
+# ---------- Add a document ----------
+
+def _game_label(game):
+    year = game["year_published"] or "?"
+    expansion = " · expansion" if game["is_expansion"] else ""
+    return f"{game['title']} ({year}){expansion} · BGG #{game['bgg_id']}"
+
+
+def _next_game():
+    """Start over with an empty game search."""
+    st.session_state.pop("admin_last_added", None)
+    st.session_state.admin_game_query = ""
+    st.session_state.pop("admin_game", None)
+
+
+def _same_game():
+    """Add another document for the game just used."""
+    st.session_state.pop("admin_last_added", None)
+
+
+def _add_document(url):
+    added = st.session_state.get("admin_last_added")
+    if added:
+        st.success(f"✅ Added '{added['title']}' for {added['game']}: "
+                   f"{added['pages']} pages, {added['chunks']} chunks.")
+        st.markdown("What next?")
+        col_next, col_same = st.columns(2)
+        col_next.button("🎲 Next game", on_click=_next_game, key="admin_next_game",
+                        help="Clear everything and add a rulebook for another game")
+        col_same.button("➕ Same game", on_click=_same_game, key="admin_same_game",
+                        help=f"Add another document (FAQ, expansion...) for {added['game']}")
+        return
+
+    query = st.text_input("1. Find the game on BoardGameGeek", placeholder="e.g. Wingspan", key="admin_game_query")
+    if not query.strip():
+        st.caption("Type part of the game's name.")
+        return
+
+    games = guru_library.search_bgg_games(url, query)
+    if not games:
+        st.warning("No BGG game matches that name. Try another spelling.")
+        return
+    labels = {g["bgg_id"]: _game_label(g) for g in games}
+    bgg_id = st.selectbox("2. Pick the exact game", list(labels), format_func=labels.get, key="admin_game")
+    game = next(g for g in games if g["bgg_id"] == bgg_id)
+
+    col_image, col_info = st.columns([1, 9], vertical_alignment="center")
+    with col_image:
+        if game["thumbnail"]:
+            st.image(game["thumbnail"], width=48)
+    with col_info:
+        existing = guru_library.get_game_documents(url, bgg_id)
+        already = ("Already in the library: " + ", ".join(escape(d["title"]) for d in existing)) if existing \
+            else "Nothing in the library yet"
+        st.markdown(
+            f"<p class='admin-doc'><b>{escape(game['title'])}</b> ({game['year_published'] or '?'}) · "
+            f"<a href='https://boardgamegeek.com/boardgame/{bgg_id}' target='_blank'>BGG ↗</a><br>"
+            f"<small>{already}</small></p>",
+            unsafe_allow_html=True,
+        )
+
+    with st.form("admin_add_document", clear_on_submit=True):
+        types = list(guru_library.DOC_TYPES)
+        has_rulebook = any(d["doc_type"] == "rulebook" for d in existing)
+        doc_type = st.radio("3. Document type", types, index=types.index("faq" if has_rulebook else "rulebook"),
+                            format_func=guru_library.DOC_TYPES.get, horizontal=True)
+        col_title, col_edition = st.columns(2)
+        title = col_title.text_input("Title (shown in citations)", placeholder="Empty = the type, e.g. FAQ")
+        edition = col_edition.text_input("Edition or version (optional)", placeholder="e.g. 2nd edition, v1.2")
+        source_url = st.text_input("Source link (empty only if no public copy exists)", help=SOURCE_HELP,
+                                   placeholder="Publisher page, BGG Files page, or a Wayback Machine copy")
+        is_current = st.checkbox("Current version (untick for an older edition you want to keep)", value=True)
+        pdf = st.file_uploader("PDF", type=["pdf"])
+        submitted = st.form_submit_button("Add to library")
+
+    if submitted:
+        _store_document(url, game, doc_type, title.strip() or DEFAULT_TITLES[doc_type],
+                        edition.strip(), source_url.strip(), is_current, pdf)
+
+
+def _store_document(url, game, doc_type, title, edition, source_url, is_current, pdf):
+    if pdf is None:
+        st.error("Choose a PDF file.")
+        return
+    if not _valid_link(source_url):
+        return
+
+    with st.status(f"Adding '{title}' for {game['title']}...", expanded=True) as status:
+        try:
+            result = guru_library.store_pdf(
+                url, pdf.getvalue(), lambda texts: guru_cache.embed_chunks(tuple(texts)),
+                bgg_id=game["bgg_id"], title=title, doc_type=doc_type, edition=edition,
+                source_url=source_url, is_current=is_current, progress=status.write,
+            )
+        except guru_library.DocumentRejected as e:
+            status.update(label="Not added", state="error")
+            st.error(str(e))
+            return
+        guru_cache.clear_library_caches()
+        status.update(label="Added to the library", state="complete", expanded=False)
+
+    st.session_state.admin_last_added = {
+        "title": title, "game": game["title"], "pages": result["pages"], "chunks": result["chunks"],
+    }
+    st.rerun()
+
+
+# ---------- Library list ----------
+
+def _add_for_game(bgg_id, title):
+    """Open the add form with this game already chosen (for a FAQ, errata, expansion...)."""
+    st.session_state.admin_view = VIEW_ADD
+    st.session_state.admin_game_query = title
+    st.session_state.admin_game = bgg_id
+    st.session_state.pop("admin_last_added", None)
+
+
+def _library(url):
+    documents = guru_library.list_documents(url)
+    if not documents:
+        st.info("The library is empty. Add the first document in the other view.")
+        return
+
+    by_game = defaultdict(list)
+    for doc in documents:
+        by_game[(doc["bgg_id"], doc["game"], doc["year_published"], doc["thumbnail"])].append(doc)
+    flash = st.session_state.pop("admin_flash", None)
+    if flash:
+        st.success(flash)
+    st.caption(f"{len(documents)} documents for {len(by_game)} games · "
+               f"database size {guru_library.database_size(url)} of 1 GB · "
+               f"✅ current · 🗄️ older edition · ⚠️ no source link · hover a game for details")
+
+    for (bgg_id, game, year, thumbnail), docs in by_game.items():
+        with st.container(border=True, key=f"admin_game_{bgg_id}"):
+            col_image, col_text, col_add, col_edit = st.columns([1, 9, 2, 2], vertical_alignment="center")
+            with col_image:
+                if thumbnail:
+                    st.image(thumbnail, width=30)
+            # Name plus a short line of document names; the details show on hover.
+            details = _details_tooltip(docs)
+            col_text.markdown(
+                f"<div title='{details}'><div class='admin-game'>{escape(game)} ({year or '?'})</div>"
+                f"<div class='admin-doc'>{' · '.join(_doc_name(d) for d in docs)}</div></div>",
+                unsafe_allow_html=True,
+            )
+            col_add.button("➕ Add", key=f"admin_add_for_{bgg_id}", on_click=_add_for_game, args=(bgg_id, game),
+                           help="Add a FAQ, errata, expansion rules... for this game")
+            col_edit.button("✏️ Edit", key=f"admin_edit_for_{bgg_id}", on_click=_open_edit, args=(bgg_id,),
+                            help="Edit or delete the documents of this game")
+
+
+def _valid_link(source_url):
+    """An empty link is allowed (no public copy exists); anything else must be a web address."""
+    if not source_url or source_url.startswith(("http://", "https://")):
+        return True
+    st.error("The source link must start with https:// (or leave it empty if no public copy exists).")
+    return False
+
+
+def _link_kind(doc):
+    kind = guru_library.source_kind(doc["source_url"])
+    return "official link" if kind == "official" else guru_library.SOURCE_KINDS[kind]
+
+
+def _doc_name(doc):
+    """Short visible name of a document, with its official link."""
+    marker = "✅" if doc["is_current"] else "🗄️"
+    edition = f" ({escape(doc['edition'])})" if doc["edition"] else ""
+    status = "" if doc["status"] == "approved" else f" <b>{doc['status'].upper()}</b>"
+    link = (f" <a href='{escape(doc['source_url'])}' target='_blank' title='{_link_kind(doc)}'>↗</a>"
+            if doc["source_url"] else " <span title='No source link'>⚠️</span>")
+    return f"{marker} {escape(doc['title'])}{edition}{status}{link}"
+
+
+def _details_tooltip(docs):
+    """Hover text with each document's details, one line per document."""
+    lines = []
+    for doc in docs:
+        edition = f" ({doc['edition']})" if doc["edition"] else ""
+        state = "current" if doc["is_current"] else "older edition"
+        lines.append(f"{doc['title']}{edition}: {guru_library.DOC_TYPES[doc['doc_type']]} · "
+                     f"{doc['num_pages']} pages · {doc['num_chunks']} chunks · {state} · {doc['status']}"
+                     + ("" if doc["source_url"] else " · no source link"))
+    return "&#10;".join(escape(line, quote=True) for line in lines)  # &#10; = line break in a tooltip
+
+
+# ---------- Edit page ----------
+
+def _open_edit(bgg_id):
+    st.session_state.admin_edit_game = bgg_id
+
+
+def _close_edit():
+    st.session_state.pop("admin_edit_game", None)
+
+
+def _edit_page(url, bgg_id):
+    """Full page for editing or deleting the documents of one game."""
+    docs = [d for d in guru_library.list_documents(url) if d["bgg_id"] == bgg_id]
+    if not docs:  # its last document was deleted
+        _close_edit()
+        st.rerun()
+
+    st.button("← Back to the library", key="admin_edit_back", on_click=_close_edit)
+    game = docs[0]
+    col_image, col_name = st.columns([1, 9], vertical_alignment="center")
+    with col_image:
+        if game["thumbnail"]:
+            st.image(game["thumbnail"], width=48)
+    col_name.markdown(
+        f"<div class='admin-game'>✏️ {escape(game['game'])} ({game['year_published'] or '?'})</div>"
+        f"<div class='admin-doc'><a href='https://boardgamegeek.com/boardgame/{bgg_id}' target='_blank'>BGG ↗</a>"
+        f" · {len(docs)} document(s)</div>",
+        unsafe_allow_html=True,
+    )
+
+    if len(docs) == 1:
+        doc = docs[0]
+    else:
+        labels = {d["id"]: f"{d['title']} ({guru_library.DOC_TYPES[d['doc_type']]})" for d in docs}
+        doc_id = st.radio("Document to edit", list(labels), format_func=labels.get, horizontal=True,
+                          key=f"admin_pick_doc_{bgg_id}")
+        doc = next(d for d in docs if d["id"] == doc_id)
+
+    st.caption(f"{doc['num_pages']} pages · {doc['num_chunks']} chunks · {doc['status']}"
+               + (f" · [{_link_kind(doc)} ↗]({doc['source_url']})" if doc["source_url"]
+                  else " · ⚠️ no source link"))
+
+    with st.form(f"admin_edit_{doc['id']}"):
+        types = list(guru_library.DOC_TYPES)
+        doc_type = st.radio("Document type", types, index=types.index(doc["doc_type"]),
+                            format_func=guru_library.DOC_TYPES.get, horizontal=True)
+        col_title, col_edition = st.columns(2)
+        title = col_title.text_input("Title (shown in citations)", value=doc["title"])
+        edition = col_edition.text_input("Edition or version", value=doc["edition"] or "")
+        source_url = st.text_input("Source link (empty only if no public copy exists)",
+                                   value=doc["source_url"] or "", help=SOURCE_HELP)
+        is_current = st.checkbox("Current version (untick for an older edition you want to keep)",
+                                 value=doc["is_current"])
+        if st.form_submit_button("💾 Save changes"):
+            if not title.strip():
+                st.error("The title can't be empty.")
+            elif _valid_link(source_url.strip()):
+                guru_library.update_document(
+                    url, doc["id"], title=title.strip(), doc_type=doc_type,
+                    edition=edition.strip(), source_url=source_url.strip(), is_current=is_current,
+                )
+                guru_cache.clear_library_caches()
+                st.session_state.admin_flash = f"✅ Saved '{title.strip()}' for {game['game']}."
+                _close_edit()
+                st.rerun()
+
+    with st.container(border=True):
+        st.markdown("**Delete this document**")
+        st.caption("Removes its text and chunks from the library. This can't be undone.")
+        confirm = st.checkbox(f"Yes, delete '{doc['title']}'", key=f"admin_confirm_delete_{doc['id']}")
+        if st.button("🗑️ Delete", key=f"admin_delete_{doc['id']}", disabled=not confirm):
+            guru_library.delete_document(url, doc["id"])
+            guru_cache.clear_library_caches()
+            st.session_state.admin_flash = f"🗑️ Deleted '{doc['title']}' from {game['game']}."
+            _close_edit()
+            st.rerun()

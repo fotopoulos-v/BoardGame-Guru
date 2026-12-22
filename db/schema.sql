@@ -80,7 +80,8 @@ create table if not exists chunks (
 );
 
 
--- Daily LLM token usage per provider (dates are UTC).
+-- Daily LLM usage per provider. Dates follow each provider's own reset:
+-- UTC for Groq, US Pacific time for Gemini.
 create table if not exists daily_usage (
     usage_date      date not null,
     provider        text not null,

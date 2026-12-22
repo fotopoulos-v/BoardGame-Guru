@@ -24,7 +24,7 @@ If you enjoy it, consider showing your support - it helps keep the Guru online a
 
 ## 💡 Features
 
-✅ Upload multiple board game rulebooks (PDFs)  
+✅ Pick your game from a library of ready-to-use rulebooks, or upload your own PDFs  
 ✅ Ask questions in natural English — no keywords needed  
 ✅ Follow-up questions keep the context of the conversation  
 ✅ Answers stream in as they are written  
@@ -96,3 +96,40 @@ python scripts/load_bgg_games.py    # copy the BGG game list from BoardGame Scou
 ```
 
 `load_bgg_games.py` reads `../BoardGame-Scout-APP/boardgames.db` by default; use `--download` to fetch Scout's latest GitHub release instead. Without a database the app still works, but the usage counter is hidden.
+
+### Daily usage counters
+
+The sidebar counts Groq **tokens** (free limit 200,000 per day) and Gemini **requests**. Google shows a project's free request limit only in [AI Studio](https://aistudio.google.com/rate-limit), so copy the "requests per day" (RPD) number for your model from there. Without it the app shows a plain count:
+
+```toml
+[gemini]
+api_key = "..."
+daily_requests = 20   # example: use your own number
+```
+
+The app counts only its own questions, so use of the same Google project elsewhere is not included.
+
+### Library admin page
+
+Open the app with `?admin` at the end of its address (for example `https://boardgame-guru.streamlit.app/?admin`). It asks for the password set in the secrets:
+
+```toml
+[admin]
+password = "a-long-random-password"
+```
+
+There you can add a rulebook (pick the BGG game, set its type, edition and official link, upload the PDF), and edit, retire or delete documents. A PDF is processed once when added; only its text, chunks and embeddings are stored, never the file itself.
+
+Every document needs a source link, which users get instead of the PDF. Use the publisher's page when it is online. If the publisher has closed, use the game's BGG Files page or a Wayback Machine (web.archive.org) snapshot of the publisher's page. The app labels BoardGameGeek and archived links automatically. Leave the link empty only if no public copy exists anywhere: users then get the game's BGG page, and the admin list marks the document with ⚠️. (Phase 3 user submissions will still need a link.)
+
+### Adding many rulebooks at once
+
+For batches, put the PDFs in `rulebooks_inbox/` (not kept in git) and run, from the repository root:
+
+```bash
+python scripts/import_rulebooks.py prepare   # adds a manifest.csv row per new PDF, guessing the BGG game from the file name
+python scripts/import_rulebooks.py check     # checks every row and reports; changes nothing
+python scripts/import_rulebooks.py import    # adds the rows that pass to the library
+```
+
+Edit `rulebooks_inbox/manifest.csv` between `prepare` and `check`: fix the BGG ids, document types, titles and source links. The check refuses unreadable (scanned) PDFs, PDFs already in the library, bad links and PDFs that don't look English. Imported PDFs and their rows move to `rulebooks_inbox/imported/`. It runs on your computer, with the database URL from `.streamlit/secrets.toml`, and processes PDFs exactly as the admin page does.

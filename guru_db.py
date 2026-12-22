@@ -43,18 +43,18 @@ def _today_utc():
     return datetime.now(timezone.utc).date()
 
 
-def get_daily_tokens(url, provider):
-    """Tokens used today (UTC) by one provider."""
+def get_daily_usage(url, provider, day=None):
+    """(tokens, requests) one provider used on a day; today in UTC unless a day is given."""
     with connect(url) as conn:
         row = conn.execute(
-            "select tokens from daily_usage where usage_date = %s and provider = %s",
-            (_today_utc(), provider),
+            "select tokens, requests from daily_usage where usage_date = %s and provider = %s",
+            (day or _today_utc(), provider),
         ).fetchone()
-    return row[0] if row else 0
+    return (row[0], row[1]) if row else (0, 0)
 
 
-def add_daily_tokens(url, provider, tokens):
-    """Add one request's tokens to today's total. Atomic, so simultaneous users can't overwrite each other."""
+def add_daily_usage(url, provider, tokens, day=None):
+    """Add one request and its tokens to a day's total. Atomic, so simultaneous users can't overwrite each other."""
     with connect(url) as conn:
         conn.execute(
             """
@@ -64,5 +64,5 @@ def add_daily_tokens(url, provider, tokens):
             do update set tokens = daily_usage.tokens + excluded.tokens,
                           requests = daily_usage.requests + 1
             """,
-            (_today_utc(), provider, int(tokens)),
+            (day or _today_utc(), provider, int(tokens)),
         )

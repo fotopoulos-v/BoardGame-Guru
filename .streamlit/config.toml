@@ -8,3 +8,8 @@ font = "sans serif"
 
 [server]
 fileWatcherType = "none"
+
+[runner]
+# The app never relies on "magic" (bare values written to the page); turning it off
+# saves re-parsing the whole script on every click.
+magicEnabled = false

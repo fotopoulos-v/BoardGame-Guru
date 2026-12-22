@@ -15,9 +15,12 @@ MIN_CHARS_PER_PAGE = 20  # below this on average, the PDF is treated as scanned 
 
 
 def extract_pages(pdf_bytes):
-    """Return the text of each page, in order (index 0 = page 1)."""
+    """Return the text of each page, in order (index 0 = page 1).
+
+    NUL characters, which some PDFs contain, are removed: Postgres text can't store them.
+    """
     reader = PdfReader(BytesIO(pdf_bytes))
-    return [page.extract_text() or "" for page in reader.pages]
+    return [(page.extract_text() or "").replace("\x00", "") for page in reader.pages]
 
 
 def is_scanned(pages):

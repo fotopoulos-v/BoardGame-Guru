@@ -64,7 +64,7 @@ def upsert_games(url, games):
     column_list = ", ".join(COLUMNS)
     updates = ", ".join(f"{c} = excluded.{c}" for c in COLUMNS if c != "bgg_id")
     with guru_db.connect(url) as conn:
-        conn.execute(f"create temp table incoming (like bgg_games including defaults) on commit drop")
+        conn.execute("create temp table incoming (like bgg_games including defaults) on commit drop")
         with conn.cursor().copy(f"copy incoming ({column_list}) from stdin") as copy:
             for game in games:
                 copy.write_row(game)

@@ -3,17 +3,20 @@ warnings.filterwarnings('ignore', message='.*torch.classes.*')
 warnings.filterwarnings('ignore', message='.*resume_download.*')
 import os
 import base64
+import io
 import time
 import streamlit as st
+import guru_cache
 import guru_db
+import guru_library
 import guru_text
+from difflib import SequenceMatcher
+from html import escape
+from PIL import Image
 import requests
 import json
-import faiss
-import numpy as np
-from sentence_transformers import SentenceTransformer
-from datetime import datetime, timezone, timedelta
-from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
 
 
 
@@ -25,7 +28,7 @@ st.set_page_config(
     page_icon="assets/images/guru_logo.png",  
     layout="centered"
 )
-EMBEDDING_MODEL_NAME = "all-MiniLM-L6-v2"
+DATABASE_URL = st.secrets.get("neon", {}).get("url") or os.getenv("NEON_URL", "")
 
 
 
@@ -125,6 +128,58 @@ st.markdown(
     }
     div[data-testid="stButton"] > button:hover { background-color: #027300 !important; transform: scale(1.05); }
 
+    /* Source tabs: two clearly separate, clickable choices */
+    div[data-testid="stTabs"] [role="tablist"] { gap: 10px; }
+    div[data-testid="stTabs"] button[role="tab"] {
+        border: 2px solid #6A2B96 !important; border-radius: 10px !important;
+        padding: 6px 18px !important; background-color: #1A0B2B; margin-bottom: 6px;
+    }
+    div[data-testid="stTabs"] button[role="tab"]:hover { border-color: #FFB703 !important; }
+    div[data-testid="stTabs"] button[role="tab"][aria-selected="true"] {
+        background-color: #531DB3; border-color: #FFB703 !important;
+    }
+    div[data-testid="stTabs"] button[role="tab"] p { font-size: 16px !important; font-weight: 700 !important; }
+
+    /* Library game list: plain rows inside a coloured frame */
+    .st-key-library_list {
+        border: 2px solid #6A2B96; border-radius: 10px; padding: 4px 6px !important;
+    }
+    .st-key-library_list div[data-testid="stRadioGroup"] { gap: 0 !important; }
+    .st-key-library_list div[data-testid="stElementContainer"],
+    .st-key-library_list div[data-testid="stRadio"],
+    .st-key-library_list div[role="radiogroup"] { width: 100% !important; }  /* rows span the frame */
+    .st-key-library_list label[data-baseweb="radio"] {
+        width: 100%; margin: 0 !important; padding: 5px 8px !important; border-radius: 6px;
+        border-bottom: 1px solid rgba(106, 43, 150, 0.35);
+    }
+    .st-key-library_list label[data-baseweb="radio"]:last-child { border-bottom: none; }
+    .st-key-library_list label[data-baseweb="radio"] > div:first-child { display: none !important; }  /* no radio circles */
+    .st-key-library_list label[data-baseweb="radio"]:hover { background-color: rgba(255, 183, 3, 0.15); }
+    .st-key-library_list label[data-baseweb="radio"]:hover p { color: #FFB703 !important; }
+    .st-key-library_list label[data-baseweb="radio"] p { font-size: 15px; }
+
+    /* A game's frame (picked in the library, or above the chat): documents listed without big gaps */
+    .st-key-library_selected,
+    .st-key-source_bar {
+        border: 2px solid #569958; border-radius: 10px; padding: 8px 12px !important;
+    }
+    .st-key-library_selected div[data-testid="stVerticalBlock"],
+    .st-key-source_bar div[data-testid="stVerticalBlock"] { gap: 0.15rem !important; }
+    .st-key-library_selected div[data-testid="stCheckbox"] label,
+    .st-key-source_bar div[data-testid="stCheckbox"] label { min-height: 0 !important; padding: 1px 0 !important; }
+    .st-key-library_selected div[data-testid="stMarkdownContainer"],
+    .st-key-source_bar div[data-testid="stMarkdownContainer"] { margin-bottom: 0 !important; }
+    .st-key-library_selected div[data-testid="stMarkdownContainer"] p,
+    .st-key-source_bar div[data-testid="stMarkdownContainer"] p { margin-bottom: 0 !important; }
+    .st-key-library_selected div[data-testid="stButton"] > button,
+    .st-key-source_bar div[data-testid="stButton"] > button { width: 100% !important; max-width: 160px; }
+    .st-key-library_selected div[data-testid="stButton"] p,
+    .st-key-source_bar div[data-testid="stButton"] p { white-space: nowrap; }
+
+    /* Less empty space above the main section */
+    div[data-testid="stMainBlockContainer"] { padding-top: 1.5rem !important; }
+    header[data-testid="stHeader"] { background: transparent !important; }
+
     /* Sticky game name */
     .sticky-game-name { position: sticky; top: 0; background-color:#08010D; color:#FFB703; padding:5px; z-index:1000; font-size: 40px; font-weight: bold; }
 
@@ -132,6 +187,15 @@ st.markdown(
     """,
     unsafe_allow_html=True
 )
+
+
+# ---------------------------
+# Admin page: open the app with ?admin at the end of its address
+# ---------------------------
+if "admin" in st.query_params:
+    import admin_page
+    admin_page.render(DATABASE_URL)
+    st.stop()
 
 
 # ---------------------------
@@ -143,8 +207,11 @@ if "messages" not in st.session_state:
 if "last_uploaded_files" not in st.session_state:
     st.session_state.last_uploaded_files = []
 
-if "game_name" not in st.session_state:
-    st.session_state.game_name = ""
+if "active_game" not in st.session_state:
+    st.session_state.active_game = None  # the library game being chatted about, if any
+
+if "library_game" not in st.session_state:
+    st.session_state.library_game = None  # game selected in the library tab
 
 if "file_uploader_key" not in st.session_state:
     st.session_state.file_uploader_key = 0  # used to reset uploader
@@ -175,7 +242,7 @@ OPENAI_MODEL = openai_cfg.get("model") or os.getenv("OPENAI_MODEL", "gpt-4.1-min
 
 GEMINI_API_KEY = gemini_cfg.get("api_key") or os.getenv("GEMINI_API_KEY", "")
 GEMINI_API_URL = "https://generativelanguage.googleapis.com/v1beta/models/"
-GEMINI_MODEL = gemini_cfg.get("model") or os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
+GEMINI_MODEL = gemini_cfg.get("model") or os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
 
 AVAILABLE_PROVIDERS = []
 if GROQ_API_KEY:
@@ -196,24 +263,14 @@ if st.session_state.llm_provider not in AVAILABLE_PROVIDERS:
 # ---------------------------
 col1, col2 = st.columns([6, 23])
 with col1:
-    st.image("assets/images/guru_logo.png", width=120)
+    st.image("assets/images/guru_logo.png", width=90)
 with col2:
     st.markdown("<h1 style='color:#FAFAFA; margin-top: 15px;'>BoardGame Guru</h1>", unsafe_allow_html=True)
 
-st.write("Upload board game rulebooks in PDF format and ask questions about the rules!")
-st.caption("📘 English only: please upload English rulebooks and ask your questions in English.")
+st.write("Find your game's rulebook in the library, or upload your own PDF, and ask questions about the rules!")
+st.caption("📘 English only: rulebooks and questions should be in English.")
 
 
-# ---------------------------
-# Game Name Input
-# ---------------------------
-game_name_input = st.text_input(
-    "Board Game Name:",
-    value=st.session_state.game_name,
-    key=f"game_name_input_{st.session_state.file_uploader_key}"
-)
-if game_name_input:
-    st.session_state.game_name = game_name_input
 
 
 
@@ -222,8 +279,13 @@ if game_name_input:
 # Sidebar: Reset button & Game Name display
 # ---------------------------
 with st.sidebar:
-    if st.session_state.game_name:
-        st.markdown(f"<h3 style='color:#FFB703; font-size:20px; margin-bottom: 2px !important; font-family:Comic Sans MS;'>{st.session_state.game_name}</h3>", 
+    active_game = st.session_state.active_game
+    game_name = active_game["title"] if active_game else (
+        st.session_state.get("loaded_name") or st.session_state.get("upload_game_name", ""))
+    if active_game and active_game.get("thumbnail"):
+        st.image(active_game["thumbnail"], width=80)
+    if game_name:
+        st.markdown(f"<h3 style='color:#FFB703; font-size:20px; margin-bottom: 2px !important; font-family:Comic Sans MS;'>{escape(game_name)}</h3>",
                     unsafe_allow_html=True)
     st.markdown("---")
     st.selectbox("Model Provider", AVAILABLE_PROVIDERS, key="llm_provider")
@@ -232,13 +294,17 @@ with st.sidebar:
     if st.button("🧹 Reset Chat", key="reset"):
         st.session_state.messages = []
         st.session_state.last_uploaded_files = []
-        st.session_state.game_name = ""
+        st.session_state.active_game = None
+        st.session_state.library_game = None
+        st.session_state.pop("upload_game_name", None)
         st.session_state.file_uploader_key += 1
         st.session_state.pdfs_processed = False
         st.session_state.processing_pdfs = False
         st.session_state.pop("index", None)
         st.session_state.pop("all_chunks", None)
-        st.session_state.pop("pdf_messages", None)
+        st.session_state.pop("loaded_files", None)
+        st.session_state.pop("loaded_name", None)
+        st.session_state.choosing_source = False
         st.session_state.pop("pdf_warnings", None)
         # Caches are shared by every user of the app, so they are not cleared here.
         st.rerun()
@@ -297,6 +363,17 @@ with st.sidebar:
 # -------------------------
 # Sidebar: Promo cards for your other apps
 # -------------------------
+@st.cache_data(show_spinner=False)
+def _small_png_base64(path, size):
+    """A logo shrunk to the size it is shown at. Full-size images embedded in the page
+    made every click slow, because the browser re-reads the whole HTML each time."""
+    with Image.open(path) as image:
+        image.thumbnail((size, size))
+        buffer = io.BytesIO()
+        image.save(buffer, format="PNG", optimize=True)
+    return base64.b64encode(buffer.getvalue()).decode()
+
+
 with st.sidebar:
     _app_dir = os.path.dirname(os.path.abspath(__file__))
     scout_logo_path = os.path.join(_app_dir, "assets", "images", "scout_logo.png")
@@ -306,8 +383,7 @@ with st.sidebar:
     def render_sidebar_promo_card(image_path, target_url, title, description, width=48):
         image_html = ""
         if os.path.exists(image_path):
-            with open(image_path, "rb") as img_file:
-                encoded_image = base64.b64encode(img_file.read()).decode()
+            encoded_image = _small_png_base64(image_path, width * 2)  # 2x for sharp high-DPI screens
             image_html = f'<img src="data:image/png;base64,{encoded_image}" alt="{title}" style="width:{width}px; height:auto; display:block; border-radius:8px; flex-shrink:0;">'
 
         st.markdown(
@@ -344,60 +420,74 @@ with st.sidebar:
 
 
 # ---------------------------
-# Sidebar: Daily token usage
+# Sidebar: free daily usage, per provider
 # ---------------------------
-DATABASE_URL = st.secrets.get("neon", {}).get("url") or os.getenv("NEON_URL", "")
-MAX_TOKENS_PER_DAY = 200_000  # Groq free-tier limit
+GROQ_TOKENS_PER_DAY = 200_000  # Groq free-tier limit
+# Google limits free requests (not tokens) per day and shows the number only in AI Studio,
+# so it is set by hand in the secrets. Without it the app shows a plain count.
+GEMINI_REQUESTS_PER_DAY = int(gemini_cfg.get("daily_requests") or 0)
+USAGE_TIMEZONES = {"Groq": "UTC", "Gemini": "America/Los_Angeles"}  # each provider's day
+
+
+def _usage_day(provider):
+    return datetime.now(ZoneInfo(USAGE_TIMEZONES[provider])).date()
 
 
 @st.cache_data(ttl=60, show_spinner=False)
-def load_daily_tokens():
-    """Groq tokens used today (UTC), or None if the database can't be reached."""
+def load_daily_usage(provider):
+    """(tokens, requests) used today, or None if the database can't be reached."""
     if not DATABASE_URL:
         return None
     try:
-        return guru_db.get_daily_tokens(DATABASE_URL, "Groq")
+        return guru_db.get_daily_usage(DATABASE_URL, provider, _usage_day(provider))
     except Exception as e:
         print(f"Could not read token usage: {type(e).__name__}")
         return None
 
 
-def record_daily_tokens(tokens):
-    """Add one Groq request's tokens to today's total in the database."""
+def record_daily_usage(provider, tokens):
+    """Add one request and its tokens to the provider's total for today."""
     if not DATABASE_URL:
         return
     try:
-        guru_db.add_daily_tokens(DATABASE_URL, "Groq", tokens)
-        load_daily_tokens.clear()
+        guru_db.add_daily_usage(DATABASE_URL, provider, tokens, _usage_day(provider))
+        load_daily_usage.clear()
     except Exception as e:
         print(f"Could not record token usage: {type(e).__name__}")
+
+
+def _reset_time_greek(provider):
+    """When the provider's next day starts, in Greek time (it shifts with daylight saving)."""
+    midnight = datetime.combine(
+        _usage_day(provider) + timedelta(days=1), datetime.min.time(), tzinfo=ZoneInfo(USAGE_TIMEZONES[provider])
+    )
+    return midnight.astimezone(ZoneInfo("Europe/Athens")).strftime("%H:%M")
+
+
+def render_daily_usage(provider, limit, unit):
+    st.markdown(f"**{provider}** · free {unit} today")
+    usage = load_daily_usage(provider)
+    if usage is None:
+        st.caption("Usage counter is unavailable right now.")
+        return
+    used = usage[0] if unit == "tokens" else usage[1]
+    if limit:
+        share = min(used / limit, 1.0)
+        st.progress(share, text=f"{used:,} of {limit:,} ({share * 100:.1f}%)")
+    else:
+        st.markdown(f"{used:,} used")
+    st.caption(f"Resets at {_reset_time_greek(provider)} Greek time")
 
 
 with st.sidebar:
     st.markdown("<div style='height:10px;'></div>", unsafe_allow_html=True)
     st.markdown("---")
     st.markdown("<div style='height:8px;'></div>", unsafe_allow_html=True)
-    st.markdown("### 📊 Daily Token Usage")
-
-    current_tokens = load_daily_tokens()
-    if current_tokens is None:
-        st.caption("Usage counter is unavailable right now.")
-    else:
-        used_percentage = min(current_tokens / MAX_TOKENS_PER_DAY, 1.0)
-        st.progress(used_percentage, text=f"{used_percentage*100:.1f}%")
-
-    # Note about reset time: the counter resets at midnight UTC, which is 02:00 in Greek
-    # winter time (UTC+2) and 03:00 in Greek summer time (UTC+3).
-    try:
-        next_reset_utc = datetime.combine(
-            datetime.now(timezone.utc).date() + timedelta(days=1), datetime.min.time(), tzinfo=timezone.utc
-        )
-        reset_local = next_reset_utc.astimezone(ZoneInfo("Europe/Athens")).strftime("%H:%M")
-        reset_note = f"ℹ️ Token usage resets every day at 00:00 UTC ({reset_local} Greek time)"
-    except ZoneInfoNotFoundError:
-        reset_note = "ℹ️ Token usage resets every day at 00:00 UTC"
-    st.markdown(f"<p style='color:#FCF2D9; font-size:14px;'>{reset_note}</p>", unsafe_allow_html=True)
-
+    st.markdown("### 📊 Daily Usage")
+    if "Groq" in AVAILABLE_PROVIDERS:
+        render_daily_usage("Groq", GROQ_TOKENS_PER_DAY, "tokens")
+    if "Gemini" in AVAILABLE_PROVIDERS:
+        render_daily_usage("Gemini", GEMINI_REQUESTS_PER_DAY, "requests")
 
 
 REQUEST_TIMEOUT = 90  # seconds
@@ -425,10 +515,10 @@ def _sse_events(response):
 def _http_error_message(provider, response):
     code = response.status_code
     if code == 429:
-        if provider == "Groq":
+        if provider in ("Groq", "Gemini"):
             return (
-                "⚠️ The model usage limit has been reached. "
-                "Please try again in a few minutes. If the day limit has been reached, try again tomorrow."
+                f"⚠️ The {provider} usage limit has been reached. Please try again in a few minutes. "
+                "If the day limit has been reached, try again tomorrow or choose another Model Provider."
             )
         return f"⚠️ {provider} rate limit reached. Please try again shortly."
     if code in (400, 413):
@@ -445,7 +535,7 @@ def _record_groq_usage(usage):
         return
     used = usage.get("total_tokens") or (usage.get("input_tokens", 0) + usage.get("output_tokens", 0))
     if used:
-        record_daily_tokens(int(used))
+        record_daily_usage("Groq", int(used))
 
 
 def _stream_responses_api(provider, url, api_key, model, prompt, max_tokens, temperature, track_usage=False):
@@ -524,12 +614,17 @@ def gemini_stream(prompt, max_tokens=250, temperature=0):
                 return
 
             got_text = False
-            for event in _sse_events(response):
-                for candidate in event.get("candidates", []):
-                    for part in candidate.get("content", {}).get("parts", []):
-                        if part.get("text") and not part.get("thought"):
-                            got_text = True
-                            yield part["text"]
+            tokens = 0
+            try:
+                for event in _sse_events(response):
+                    tokens = event.get("usageMetadata", {}).get("totalTokenCount") or tokens  # running total
+                    for candidate in event.get("candidates", []):
+                        for part in candidate.get("content", {}).get("parts", []):
+                            if part.get("text") and not part.get("thought"):
+                                got_text = True
+                                yield part["text"]
+            finally:  # an answer cut short still counts as a request
+                record_daily_usage("Gemini", tokens)
 
             if not got_text:
                 yield "⚠️ Unexpected response format from Gemini. Please try again."
@@ -570,7 +665,7 @@ def _retrieve_chunks(query, history):
     Most come from the question alone; the rest come from the question combined with the
     previous one, so a follow-up like "and with 2 players?" still finds the right section.
     """
-    model = load_embedding_model()
+    model = guru_cache.load_embedding_model()
     index = st.session_state.index
     k = min(TOP_K, index.ntotal)
 
@@ -670,55 +765,189 @@ def extract_pdf_pages(file_data):
     return [(file_name, guru_text.extract_pages(content)) for file_name, content in file_data]
 
 
-@st.cache_resource(show_spinner=False)
-def load_embedding_model():
-    """Load the embedding model once per server, shared by all users."""
-    return SentenceTransformer(EMBEDDING_MODEL_NAME)
+# ---------------------------
+# Rulebook sources: the library, or the user's own PDFs
+# ---------------------------
+LOGO_PATH = "assets/images/guru_logo.png"
+BGG_LOGO_PATH = "assets/images/powered_by_bgg.png"
 
 
-@st.cache_data(show_spinner=False, max_entries=20, ttl=6 * 3600)
-def embed_chunks(chunks):
-    """Embed a tuple of chunks. Vectors are normalised so inner product = cosine similarity."""
-    model = load_embedding_model()
-    embeddings = model.encode(
-        list(chunks), convert_to_numpy=True, normalize_embeddings=True, show_progress_bar=False
+def start_chat(chunks, embeddings, active_game=None, loaded_files=(), loaded_name="", warnings=()):
+    """Make these chunks the ones the Guru answers from, and start a fresh chat."""
+    st.session_state.index = guru_cache.build_faiss_index(embeddings)
+    st.session_state.all_chunks = chunks
+    st.session_state.pdfs_processed = True
+    st.session_state.active_game = active_game
+    st.session_state.loaded_files = list(loaded_files)
+    st.session_state.loaded_name = loaded_name  # kept here: widget values are dropped while the tabs are hidden
+    st.session_state.pdf_warnings = list(warnings)
+    st.session_state.messages = []
+    st.session_state.choosing_source = False
+
+
+def _document_label(doc):
+    label = doc["title"]
+    if doc["edition"]:
+        label += f" ({doc['edition']})"
+    if not doc["is_current"]:
+        label += " · older edition"
+    return label
+
+
+def _official_links(documents, bgg_id):
+    """'Official: Rulebook ↗ · FAQ ↗', saying which links are archived copies or BGG pages.
+
+    A document without a source link points to the game's BGG page instead.
+    """
+    links, all_official = [], True
+    for d in documents:
+        if d["source_url"]:
+            kind = guru_library.source_kind(d["source_url"])
+            url = d["source_url"].replace("(", "%28").replace(")", "%29")
+            note = "" if kind == "official" else f" ({guru_library.SOURCE_KINDS[kind]})"
+        else:
+            url = f"https://boardgamegeek.com/boardgame/{bgg_id}"
+            note = " (no public copy online, game page on BGG)"
+        if note:
+            all_official = False
+        links.append(f"[{escape(d['title'])} ↗]({url}){note}")
+    if not links:
+        return ""
+    return ("Official: " if all_official else "Sources: ") + " · ".join(links)
+
+
+@st.fragment  # opening the list or picking a game reruns only this tab, not the whole page
+def render_library_tab():
+    if not DATABASE_URL:
+        st.info("The library isn't available in this deployment. Use the **Upload your own PDF** tab.")
+        return
+    try:
+        games = guru_cache.library_games(DATABASE_URL)
+    except Exception as e:
+        print(f"Library search failed: {type(e).__name__}")
+        st.warning("The library can't be reached right now. You can still use the **Upload your own PDF** tab.")
+        return
+    if not games:
+        st.info("The library is empty for now. Use the **Upload your own PDF** tab.")
+        return
+
+    known = {g["bgg_id"] for g in games}
+    if st.session_state.library_game and st.session_state.library_game["bgg_id"] not in known:
+        st.session_state.library_game = None  # removed from the library since it was picked
+
+    col_search, col_browse = st.columns([5, 2], vertical_alignment="center")
+    with col_search:
+        query = st.text_input(
+            "Search the library", placeholder=f"🔍 Search {len(games)} games by name...",
+            label_visibility="collapsed", key="library_query",
+        )
+    with col_browse:
+        is_open = st.session_state.get("library_open", False)
+        st.button("✖ Hide list" if is_open else "📋 Show all", key="library_toggle",
+                  on_click=_toggle_library_list)
+
+    # The list stays closed unless the user is searching or asked to browse.
+    if st.session_state.get("library_open") or query.strip():
+        matches = _matching_games(games, query)
+        if not matches:
+            st.caption(f"“{query.strip()}” isn't in the library yet. Use the **Upload your own PDF** tab.")
+            return
+        by_label = {}
+        for game in matches:
+            label = f"{game['title']} ({game['year_published'] or '?'})"
+            if label in by_label:  # two games with the same name and year
+                label += f" · BGG #{game['bgg_id']}"
+            by_label[label] = game
+        # A scroll box keeps the list short once the library grows.
+        list_height = 8 * 30 if len(by_label) > 8 else "content"
+        with st.container(height=list_height, border=False, key="library_list"):
+            st.radio("Pick your game", list(by_label), index=None, label_visibility="collapsed",
+                     key="library_pick", on_change=_pick_library_game, args=(by_label,))
+    elif st.session_state.library_game:
+        render_library_documents(st.session_state.library_game)
+    else:
+        st.caption("Type a game's name, or click **Show all** to browse the library. "
+                   "Not there? Use the **Upload your own PDF** tab.")
+
+
+def _toggle_library_list():
+    st.session_state.library_open = not st.session_state.get("library_open", False)
+
+
+def _pick_library_game(by_label):
+    """Remember the picked game and close the list so it stops taking space."""
+    picked = st.session_state.get("library_pick")
+    if picked in by_label:
+        st.session_state.library_game = by_label[picked]
+    st.session_state.pop("library_pick", None)
+    st.session_state.library_open = False
+    st.session_state.library_query = ""
+
+
+def _matching_games(games, query):
+    """Games whose title contains every typed word, allowing small typos ("wingspn")."""
+    words = query.lower().split()
+    if not words:
+        return games
+
+    def word_matches(word, title_words):
+        return any(word in t or SequenceMatcher(None, word, t).ratio() >= 0.75 for t in title_words)
+
+    return [g for g in games
+            if all(word_matches(w, g["title"].lower().replace(":", " ").split()) for w in words)]
+
+
+def render_library_documents(game):
+    documents = guru_cache.library_documents(DATABASE_URL, game["bgg_id"])
+    with st.container(border=False, key="library_selected"):  # framed, see the CSS
+        col_image, col_docs, col_button = st.columns([1, 6, 2], vertical_alignment="center")
+        with col_image:
+            st.image(game["thumbnail"] or LOGO_PATH, width=56)
+        with col_docs:
+            year = f" ({game['year_published']})" if game.get("year_published") else ""
+            name = f"**{escape(game['title'])}**{year}"
+            if len(documents) == 1:
+                chosen = documents
+                st.markdown(f"{name} · {_document_label(documents[0])}")
+            else:
+                st.markdown(name)
+                chosen = [
+                    doc for doc in documents
+                    if st.checkbox(_document_label(doc), value=doc["is_current"], key=f"library_doc_{doc['id']}")
+                ]
+            links = _official_links(documents, game["bgg_id"])
+            if links:
+                st.caption(links)
+        with col_button:
+            load = st.button("📖 Load", key=f"library_load_{game['bgg_id']}", disabled=not chosen)
+
+    if load:
+        with st.spinner(f"Loading {game['title']}..."):
+            ids = tuple(sorted(doc["id"] for doc in chosen))
+            chunks, embeddings = guru_cache.library_chunks(DATABASE_URL, ids)
+        if not chunks:
+            st.error("These documents have no text stored. Please tell the app owner.")
+            return
+        start_chat(chunks, embeddings, active_game={**game, "documents": chosen})
+        st.rerun()
+
+
+def render_upload_tab():
+    st.text_input("Board Game Name:", key="upload_game_name")
+    uploaded_files = st.file_uploader(
+        "Upload one or more rulebook PDFs",
+        type=["pdf"],
+        accept_multiple_files=True,
+        key=f"file_uploader_{st.session_state.file_uploader_key}"
     )
-    return embeddings.astype("float32")
+    if not uploaded_files:
+        return
 
+    st.caption(f"Selected files: {len(uploaded_files)}")
+    if not st.button("⚙️ Process PDFs", disabled=st.session_state.processing_pdfs):
+        return
 
-def build_faiss_index(embeddings):
-    index = faiss.IndexFlatIP(embeddings.shape[1])
-    index.add(embeddings)
-    return index
-
-
-
-
-
-# ---------------------------
-# File uploader
-# ---------------------------
-uploaded_files = st.file_uploader(
-    "Upload one or more rulebook PDFs",
-    type=["pdf"],
-    accept_multiple_files=True,
-    key=f"file_uploader_{st.session_state.file_uploader_key}"
-)
-if not uploaded_files:
-    st.info("Please upload one or more PDF rulebooks to continue.")
-    st.stop()
-
-st.caption(f"Selected files: {len(uploaded_files)}")
-
-# ---------------------------
-# Process PDFs button
-# ---------------------------
-if st.button("⚙️ Process PDFs", disabled=st.session_state.processing_pdfs):
-    current_files = [f.name for f in uploaded_files]
-    if current_files != st.session_state.last_uploaded_files:
-        st.session_state.messages = []
-        st.session_state.last_uploaded_files = current_files
-
+    st.session_state.last_uploaded_files = [f.name for f in uploaded_files]
     st.session_state.processing_pdfs = True
 
     status_box = st.status("Processing PDFs...", expanded=True)
@@ -729,7 +958,7 @@ if st.button("⚙️ Process PDFs", disabled=st.session_state.processing_pdfs):
 
         status_box.write("Splitting rulebook content into retrievable chunks...")
         all_chunks = []
-        readable_files = 0
+        readable_files = []
         pdf_warnings = []
         for name, pages in pdf_pages:
             # Scanned rulebooks are images of pages: pypdf finds (almost) no text in them.
@@ -738,7 +967,7 @@ if st.button("⚙️ Process PDFs", disabled=st.session_state.processing_pdfs):
                     f"⚠️ '{name}' contains no readable text (it is probably a scanned image) and was skipped."
                 )
                 continue
-            readable_files += 1
+            readable_files.append(name)
             all_chunks.extend({**chunk, "source": name} for chunk in guru_text.chunk_pages(pages))
 
         if not all_chunks:
@@ -748,47 +977,78 @@ if st.button("⚙️ Process PDFs", disabled=st.session_state.processing_pdfs):
             )
 
         status_box.write("Building embeddings and search index...")
-        embeddings = embed_chunks(tuple(chunk["text"] for chunk in all_chunks))
-        st.session_state.index = build_faiss_index(embeddings)
-        st.session_state.all_chunks = all_chunks
-        st.session_state.pdfs_processed = True
-
-        # ✅ Store messages only (don't display yet)
-        st.session_state.pdf_warnings = pdf_warnings
-        st.session_state.pdf_messages = [
-            f"✅ Loaded {readable_files} PDF(s) successfully",
-            f"✅ Indexed {len(all_chunks)} text chunks for retrieval"
-        ]
-
+        embeddings = guru_cache.embed_chunks(tuple(chunk["text"] for chunk in all_chunks))
+        start_chat(all_chunks, embeddings, loaded_files=readable_files,
+                   loaded_name=st.session_state.get("upload_game_name", ""), warnings=pdf_warnings)
         status_box.update(label="PDF processing complete", state="complete", expanded=False)
     except Exception as e:
         st.session_state.pdfs_processed = False
         status_box.update(label="PDF processing failed", state="error", expanded=True)
         st.error(f"Failed while processing PDFs: {e}")
+        return
     finally:
         st.session_state.processing_pdfs = False
+    st.rerun()
 
 
-# ---------------------------
-# Stop until PDFs are processed
-# ---------------------------
-if not st.session_state.get("pdfs_processed", False):
-    st.stop()
+def render_source_bar():
+    """One compact line saying what the Guru is reading, with a button to change it."""
+    game = st.session_state.active_game
+    with st.container(border=False, key="source_bar"):  # framed, see the CSS
+        col_image, col_info, col_button = st.columns([1, 5, 2], vertical_alignment="center")
+        with col_image:
+            image = (game.get("thumbnail") if game else None) or LOGO_PATH
+            st.image(image, width=56)
+        with col_info:
+            if game:
+                year = f" ({game['year_published']})" if game.get("year_published") else ""
+                st.markdown(f"**{escape(game['title'])}**{year} · " + ", ".join(_document_label(d) for d in game["documents"]))
+                links = _official_links(game["documents"], game["bgg_id"])
+                if links:
+                    st.caption(links)
+            else:
+                name = st.session_state.get("loaded_name") or "Your rulebook"
+                files = st.session_state.get("loaded_files", [])
+                st.markdown(f"**{escape(name)}** · {len(files)} uploaded PDF(s)")
+                st.caption(", ".join(escape(f) for f in files))
+        with col_button:
+            if st.button("🔄 Change game", key="change_source"):
+                st.session_state.choosing_source = True
+                st.rerun()
 
-# Redisplay success messages after re-run
-if "pdf_messages" in st.session_state:
-    for msg in st.session_state.pdf_messages:
-        st.success(msg)
+
+if st.session_state.pdfs_processed and not st.session_state.get("choosing_source"):
+    render_source_bar()
+else:
+    if st.session_state.pdfs_processed and st.button("↩ Back to chat", key="keep_source"):
+        st.session_state.choosing_source = False
+        st.rerun()
+    tab_library, tab_upload = st.tabs(["📚 Search uploaded games", "📤 Upload your own PDF"])
+    with tab_library:
+        render_library_tab()
+    with tab_upload:
+        render_upload_tab()
+    if os.path.exists(BGG_LOGO_PATH):
+        st.markdown(
+            f'<a href="https://boardgamegeek.com" target="_blank" rel="noopener noreferrer">'
+            f'<img src="data:image/png;base64,{base64.b64encode(open(BGG_LOGO_PATH, "rb").read()).decode()}" '
+            f'width="100" alt="Powered by BGG"></a>',
+            unsafe_allow_html=True,
+        )
+    st.stop()  # the chat appears once rulebooks are loaded
+
 for msg in st.session_state.get("pdf_warnings", []):
     st.warning(msg)
 
 
-
 # ---------------------------
-# Visual separator before chat section
+# Chat section
 # ---------------------------
-st.markdown("<hr style='border:2px solid cyan; margin-top:30px; margin-bottom:30px;'>", unsafe_allow_html=True)
-st.markdown("<h3 style='color:#00FFFF;'>💬 Chat with the Guru</h3>", unsafe_allow_html=True)
+st.markdown(
+    "<hr style='border:1px solid cyan; margin:8px 0 8px 0;'>"
+    "<h3 style='color:#00FFFF; margin:0; padding:0;'>💬 Chat with the Guru</h3>",
+    unsafe_allow_html=True,
+)
 st.caption(f"Active provider: {st.session_state.llm_provider}")
 
 # Chat input at the main script level so Streamlit keeps it sticky at the bottom.

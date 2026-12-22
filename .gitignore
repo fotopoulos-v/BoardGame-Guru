@@ -36,3 +36,6 @@ pdfs/
 uploads/
 temp/
 previous_versions/
+
+# Batch import folder (PDFs are processed into the database, never committed)
+rulebooks_inbox/
