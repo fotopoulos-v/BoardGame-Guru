@@ -175,6 +175,18 @@ st.markdown(
     .st-key-source_bar div[data-testid="stButton"] > button { width: 100% !important; max-width: 160px; }
     .st-key-library_selected div[data-testid="stButton"] p,
     .st-key-source_bar div[data-testid="stButton"] p { white-space: nowrap; }
+    /* Sidebar usage counters: one framed card per provider, each in its own color */
+    .st-key-usage_groq, .st-key-usage_gemini {
+        border: 2px solid; border-radius: 10px; padding: 10px 12px; gap: 0.3rem !important;
+    }
+    .st-key-usage_groq { border-color: #F55036; }
+    .st-key-usage_gemini { border-color: #4285F4; }
+    .st-key-usage_groq div[data-testid="stProgress"] div[role="progressbar"] > div > div > div { background-color: #F55036 !important; }
+    .st-key-usage_gemini div[data-testid="stProgress"] div[role="progressbar"] > div > div > div { background-color: #4285F4 !important; }
+    .st-key-usage_groq div[data-testid="stMarkdownContainer"],
+    .st-key-usage_gemini div[data-testid="stMarkdownContainer"],
+    .st-key-usage_groq div[data-testid="stCaptionContainer"],
+    .st-key-usage_gemini div[data-testid="stCaptionContainer"] { margin-bottom: 0 !important; }
 
     /* Less empty space above the main section */
     div[data-testid="stMainBlockContainer"] { padding-top: 1.5rem !important; }
@@ -485,13 +497,16 @@ with st.sidebar:
     st.markdown("<div style='height:8px;'></div>", unsafe_allow_html=True)
     st.markdown("### 📊 Daily Usage")
     if "Groq" in AVAILABLE_PROVIDERS:
-        render_daily_usage("Groq", GROQ_TOKENS_PER_DAY, "tokens")
+        with st.container(key="usage_groq"):
+            render_daily_usage("Groq", GROQ_TOKENS_PER_DAY, "tokens")
     if "Gemini" in AVAILABLE_PROVIDERS:
-        render_daily_usage("Gemini", GEMINI_REQUESTS_PER_DAY, "requests")
+        with st.container(key="usage_gemini"):
+            render_daily_usage("Gemini", GEMINI_REQUESTS_PER_DAY, "requests")
 
 
 REQUEST_TIMEOUT = 90  # seconds
 HISTORY_TURNS = 2  # previous question/answer pairs sent along for follow-up questions
+BUSY_RETRY_DELAY = 2  # seconds to wait before the single retry when a provider is overloaded (503)
 TOP_K = 10  # rulebook chunks sent to the model per question
 
 
@@ -526,7 +541,22 @@ def _http_error_message(provider, response):
             f"⚠️ {provider} could not process this request, usually because it is too large. "
             "Try a shorter question or process fewer PDFs."
         )
+    if code == 503:
+        return (
+            f"⚠️ {provider} is very busy right now. This is usually temporary: "
+            "please try again in a minute or choose another Model Provider."
+        )
     return f"❌ API Error ({code}): {response.text[:500]}"
+
+
+def _post_stream(url, headers, payload):
+    """Send a streaming request, retrying once if the provider is overloaded (503)."""
+    response = requests.post(url, headers=headers, json=payload, stream=True, timeout=REQUEST_TIMEOUT)
+    if response.status_code == 503:
+        response.close()
+        time.sleep(BUSY_RETRY_DELAY)
+        response = requests.post(url, headers=headers, json=payload, stream=True, timeout=REQUEST_TIMEOUT)
+    return response
 
 
 def _record_groq_usage(usage):
@@ -549,7 +579,7 @@ def _stream_responses_api(provider, url, api_key, model, prompt, max_tokens, tem
         "stream": True,
     }
     try:
-        with requests.post(url, headers=headers, json=payload, stream=True, timeout=REQUEST_TIMEOUT) as response:
+        with _post_stream(url, headers, payload) as response:
             if response.status_code != 200:
                 yield _http_error_message(provider, response)
                 return
@@ -608,7 +638,7 @@ def gemini_stream(prompt, max_tokens=250, temperature=0):
         "generationConfig": {"temperature": temperature, "maxOutputTokens": max_tokens},
     }
     try:
-        with requests.post(url, headers=headers, json=payload, stream=True, timeout=REQUEST_TIMEOUT) as response:
+        with _post_stream(url, headers, payload) as response:
             if response.status_code != 200:
                 yield _http_error_message("Gemini", response)
                 return
