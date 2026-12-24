@@ -10,6 +10,7 @@ import guru_cache
 import guru_db
 import guru_library
 import guru_submissions
+import guru_telegram
 import guru_text
 from difflib import SequenceMatcher
 from html import escape
@@ -834,6 +835,7 @@ def extract_pdf_pages(file_data):
 # Rulebook sources: the library, or the user's own PDFs
 # ---------------------------
 LOGO_PATH = "assets/images/guru_logo.png"
+ADMIN_URL = "https://boardgame-guru.streamlit.app/?admin"
 BGG_LOGO_PATH = "assets/images/powered_by_bgg.png"
 
 
@@ -1113,7 +1115,23 @@ def render_suggestion_fields(uploaded_files):
     elif not guru_submissions.is_web_link(source_url):
         problem = "Add the source link: a full web address starting with https://."
     return {"problem": problem, "file": file, "bgg_id": bgg_id, "doc_type": doc_type,
-            "edition": edition, "source_url": source_url, "note": note}
+            "edition": edition, "source_url": source_url, "note": note,
+            "game": guru_library.game_label(games[bgg_id]) if bgg_id is not None else ""}
+
+
+def _suggestion_message(suggestion, data, pages, result):
+    """The Telegram text that tells the owner about a new suggestion."""
+    edition = f" ({suggestion['edition'].strip()})" if suggestion["edition"].strip() else ""
+    lines = [
+        "📥 New rulebook suggestion",
+        suggestion["game"],
+        f"{guru_library.DOC_TYPES[suggestion['doc_type']]}{edition} · {len(pages)} pages · {len(data) / 1e6:.1f} MB"
+        + ("" if result["file_saved"] else " · PDF not stored"),
+        f"Source: {suggestion['source_url']}",
+    ]
+    if suggestion["note"].strip():
+        lines.append(f"Note: {suggestion['note'].strip()}")
+    return "\n".join(lines + ["", f"Review: {ADMIN_URL}"])
 
 
 def send_suggestion(suggestion, file_name, data, pages):
@@ -1132,10 +1150,12 @@ def send_suggestion(suggestion, file_name, data, pages):
         print(f"Saving a suggestion failed: {type(e).__name__}")
         return False, "The library can't be reached right now. Please try again later."
     st.session_state.suggestions_sent = sent + 1
+    # Already saved: if Telegram fails, the suggestion still waits on the admin page.
+    guru_telegram.notify(st.secrets.get("telegram", {}), _suggestion_message(suggestion, data, pages, result))
     if result["file_saved"]:
         return True, "Thank you! Your rulebook was sent for review."
-    return True, (f"Thank you! The PDF is over {guru_submissions.MAX_MB} MB or {guru_submissions.MAX_PAGES} pages, "
-                  "so only its details and link were sent for review.")
+    return True, ("Thank you! Your suggestion was sent for review. The PDF is too large to store, "
+                  "so the app owner will get it from your source link.")
 
 
 def render_source_bar():

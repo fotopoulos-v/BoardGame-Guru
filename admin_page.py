@@ -332,7 +332,7 @@ def _review(url, item):
     with col_image:
         if item["thumbnail"]:
             st.image(item["thumbnail"], width=48)
-    size = f"{item['file_size'] / 1e6:.1f} MB" if has_file else "PDF too large, not kept"
+    size = f"{item['file_size'] / 1e6:.1f} MB" if has_file else "PDF not stored"
     col_text.markdown(
         f"<div class='admin-game'>{escape(item['game'])} ({item['year_published'] or '?'})</div>"
         f"<div class='admin-doc'>{item['num_pages']} pages · {size} · "
@@ -393,7 +393,7 @@ def _review(url, item):
 
 def _approve(url, item, game, replacement, **details):
     if item["file_size"] is None and replacement is None:
-        st.error("Add the PDF first: it was too large to keep with the suggestion.")
+        st.error("Add the PDF first: it wasn't stored with the suggestion.")
         return
     with st.status(f"Adding '{details['title']}' for {game['title']}...", expanded=True) as status:
         try:

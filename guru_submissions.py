@@ -16,8 +16,9 @@ import guru_text
 from guru_db import connect
 from guru_library import DocumentRejected
 
-MAX_MB = 20
+MAX_MB = 50
 MAX_PAGES = 150
+MAX_STORED_MB = 300  # all waiting PDFs together: the free database holds 1 GB
 MAX_WAITING = 15     # submissions waiting for review, from all users together
 MAX_PER_VISIT = 3    # counted by the app in the browser session
 MAX_LINK_CHARS = 500
@@ -46,7 +47,7 @@ def submit(url, data, file_name, pages, *, bgg_id, doc_type, edition="", source_
     """Save a user's rulebook for review. `pages` are its page texts, already extracted.
 
     Raises DocumentRejected, with a message for the user, if it can't be accepted. A PDF over
-    the size or page limit is saved without the file. Returns {"id", "file_saved"}.
+    the size or page limit, or with no storage left, is saved without the file. Returns {"id", "file_saved"}.
     """
     if not is_web_link(source_url):
         raise DocumentRejected("The source link must be a full web address starting with https://.")
@@ -58,7 +59,6 @@ def submit(url, data, file_name, pages, *, bgg_id, doc_type, edition="", source_
         raise DocumentRejected("This PDF doesn't look like English. The library has English rulebooks only.")
 
     sha256 = hashlib.sha256(data).hexdigest()
-    keep_file = not is_too_large(data, pages)
     try:
         with connect(url) as conn:
             conn.execute("select pg_advisory_xact_lock(%s)", (_WAITING_LOCK,))
@@ -68,6 +68,8 @@ def submit(url, data, file_name, pages, *, bgg_id, doc_type, edition="", source_
             waiting = conn.execute("select count(*) from documents where status = 'pending'").fetchone()[0]
             if waiting >= MAX_WAITING:
                 raise DocumentRejected("Too many suggestions are waiting for review. Please try again in a few days.")
+            stored = conn.execute("select coalesce(sum(octet_length(pdf)), 0) from pending_files").fetchone()[0]
+            keep_file = not is_too_large(data, pages) and stored + len(data) <= MAX_STORED_MB * 1_000_000
             document_id = conn.execute(
                 """
                 insert into documents (bgg_id, title, doc_type, edition, source_url, sha256, num_pages,
