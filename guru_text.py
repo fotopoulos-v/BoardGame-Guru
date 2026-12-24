@@ -4,6 +4,7 @@ Shared by the app (uploads chatted with in memory) and by the library tools, so 
 rulebook is split the same way wherever it is processed.
 """
 
+import re
 from bisect import bisect_right
 from io import BytesIO
 
@@ -12,6 +13,8 @@ from pypdf import PdfReader
 CHUNK_SIZE = 1200   # characters
 CHUNK_OVERLAP = 200
 MIN_CHARS_PER_PAGE = 20  # below this on average, the PDF is treated as scanned images
+# Very common English words: an English rulebook is full of them.
+ENGLISH_WORDS = {"the", "and", "of", "to", "a", "in", "you", "is", "your", "each", "player", "card", "turn"}
 
 
 def extract_pages(pdf_bytes):
@@ -27,6 +30,12 @@ def is_scanned(pages):
     """True if the PDF has (almost) no extractable text, as with scanned page images."""
     total = sum(len(p.strip()) for p in pages)
     return total < MIN_CHARS_PER_PAGE * max(len(pages), 1)
+
+
+def looks_english(pages):
+    """True if most of the text is English (all pages count, so a translated or blank front part can't fool it)."""
+    words = re.findall(r"[a-z]+", " ".join(pages).lower())
+    return not words or sum(w in ENGLISH_WORDS for w in words) / len(words) >= 0.08
 
 
 def chunk_pages(pages, chunk_size=CHUNK_SIZE, overlap=CHUNK_OVERLAP):

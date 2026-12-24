@@ -43,6 +43,7 @@ sys.path.insert(0, str(ROOT))
 
 import guru_db  # noqa: E402
 import guru_library  # noqa: E402
+import guru_text  # noqa: E402
 
 DEFAULT_INBOX = ROOT / "rulebooks_inbox"
 COLUMNS = ["file", "bgg_id", "game", "doc_type", "title", "edition", "source_url", "is_current", "notes"]
@@ -59,8 +60,6 @@ NOISE_WORDS = {
     "english", "web", "final", "print", "digital", "version", "manual", "lowres", "low", "res", "hq",
     "pdf", "board", "boardgame", "quick", "start", "quickstart", "compressed",
 }
-# Very common English words: an English rulebook is full of them.
-ENGLISH_WORDS = {"the", "and", "of", "to", "a", "in", "you", "is", "your", "each", "player", "card", "turn"}
 
 
 # ---------- Manifest ----------
@@ -113,12 +112,6 @@ def prepare(url, inbox, manifest):
 
 # ---------- check ----------
 
-def looks_english(pages):
-    """True if most of the text is English (all pages count, so a translated or blank front part can't fool it)."""
-    words = re.findall(r"[a-z]+", " ".join(pages).lower())
-    return not words or sum(w in ENGLISH_WORDS for w in words) / len(words) >= 0.08
-
-
 def check_row(url, inbox, row, seen_sha):
     """Return (problems, warnings, info) for a row; info has what the import needs."""
     problems, warnings = [], []
@@ -155,12 +148,13 @@ def check_row(url, inbox, row, seen_sha):
     except guru_library.DocumentRejected as e:
         return problems + [str(e)], warnings, info
     duplicate = guru_library.find_document_by_sha(url, sha256)
-    if duplicate:
-        problems.append(f"already in the library as '{duplicate['title']}' for {duplicate['game']}")
+    if duplicate and duplicate["status"] != "rejected":  # a rejected suggestion can still be added by the owner
+        where = "waiting for review" if duplicate["status"] == "pending" else "already in the library"
+        problems.append(f"{where} as '{duplicate['title']}' for {duplicate['game']}")
     if sha256 in seen_sha:
         problems.append(f"same PDF as {seen_sha[sha256]} in this manifest")
     seen_sha.setdefault(sha256, row["file"])
-    if not looks_english(pages) and "english ok" not in row["notes"].lower():
+    if not guru_text.looks_english(pages) and "english ok" not in row["notes"].lower():
         problems.append("doesn't look like English (write 'english ok' in notes if it is)")
     info.update(data=data, pages=len(pages), size_mb=size_mb)
     return problems, warnings, info

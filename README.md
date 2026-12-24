@@ -120,7 +120,13 @@ password = "a-long-random-password"
 
 There you can add a rulebook (pick the BGG game, set its type, edition and official link, upload the PDF), and edit, retire or delete documents. A PDF is processed once when added; only its text, chunks and embeddings are stored, never the file itself.
 
-Every document needs a source link, which users get instead of the PDF. Use the publisher's page when it is online. If the publisher has closed, use the game's BGG Files page or a Wayback Machine (web.archive.org) snapshot of the publisher's page. The app labels BoardGameGeek and archived links automatically. Leave the link empty only if no public copy exists anywhere: users then get the game's BGG page, and the admin list marks the document with ⚠️. (Phase 3 user submissions will still need a link.)
+Every document needs a source link, which users get instead of the PDF. Use the publisher's page when it is online. If the publisher has closed, use the game's BGG Files page or a Wayback Machine (web.archive.org) snapshot of the publisher's page. The app labels BoardGameGeek and archived links automatically. Leave the link empty only if no public copy exists anywhere: users then get the game's BGG page, and the admin list marks the document with ⚠️.
+
+### Rulebooks suggested by users
+
+When users upload their own PDF, they can tick a box to suggest it for the library. They pick the BGG game and must give a source link. Suggestions wait in the **Pending** view of the admin page, where you can open the PDF, correct the details, and approve or reject it. Nothing appears in the library before you approve it.
+
+The PDF is stored only while it waits. Scanned, non-English and already known PDFs are refused. For a PDF over 20 MB or 150 pages only the details and link are saved, and you add the file when approving. At most 15 suggestions can wait at a time, and 3 can be sent per visit. The limits are at the top of `guru_submissions.py`.
 
 ### Adding many rulebooks at once
 

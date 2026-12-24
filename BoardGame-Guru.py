@@ -9,6 +9,7 @@ import streamlit as st
 import guru_cache
 import guru_db
 import guru_library
+import guru_submissions
 import guru_text
 from difflib import SequenceMatcher
 from html import escape
@@ -1008,7 +1009,11 @@ def render_upload_tab():
         return
 
     st.caption(f"Selected files: {len(uploaded_files)}")
+    suggestion = render_suggestion_fields(uploaded_files) if DATABASE_URL else None
     if not st.button("⚙️ Process PDFs", disabled=st.session_state.processing_pdfs):
+        return
+    if suggestion and suggestion["problem"]:
+        st.error(f"{suggestion['problem']} Or untick the box to chat without suggesting the rulebook.")
         return
 
     st.session_state.last_uploaded_files = [f.name for f in uploaded_files]
@@ -1044,6 +1049,11 @@ def render_upload_tab():
         embeddings = guru_cache.embed_chunks(tuple(chunk["text"] for chunk in all_chunks))
         start_chat(all_chunks, embeddings, loaded_files=readable_files,
                    loaded_name=st.session_state.get("upload_game_name", ""), warnings=pdf_warnings)
+        if suggestion:
+            status_box.write("Sending your suggestion for the library...")
+            position = suggestion["file"]
+            st.session_state.suggestion_result = send_suggestion(
+                suggestion, *file_data[position], pages=pdf_pages[position][1])
         status_box.update(label="PDF processing complete", state="complete", expanded=False)
     except Exception as e:
         st.session_state.pdfs_processed = False
@@ -1053,6 +1063,79 @@ def render_upload_tab():
     finally:
         st.session_state.processing_pdfs = False
     st.rerun()
+
+
+def render_suggestion_fields(uploaded_files):
+    """The opt-in 'suggest for the library' fields. None if not ticked, else the details to send.
+
+    "problem" says what is still missing, or is empty.
+    """
+    if not st.checkbox("Also suggest this rulebook for the library", key="suggest_on",
+                       help="The app owner checks every suggestion before it appears in the library."):
+        return None
+    with st.container(border=True, key="suggestion"):
+        st.caption("English rulebooks only. Other users will chat with its text and get your source link, "
+                   "never the PDF itself.")
+        file = 0
+        if len(uploaded_files) > 1:
+            file = st.selectbox("Which PDF?", range(len(uploaded_files)), key="suggest_file",
+                                format_func=lambda i: uploaded_files[i].name)
+
+        name = st.text_input("Find the game on BoardGameGeek", key="suggest_game_query",
+                             placeholder=st.session_state.get("upload_game_name") or "e.g. Wingspan")
+        name = name.strip() or st.session_state.get("upload_game_name", "").strip()
+        games = {}
+        if name:
+            try:
+                games = {g["bgg_id"]: g for g in guru_cache.search_bgg_games(DATABASE_URL, name)}
+            except Exception as e:
+                print(f"BGG game search failed: {type(e).__name__}")
+        bgg_id = None
+        if games:  # an empty picker would remember "nothing picked" after games are found
+            bgg_id = st.selectbox("Exact game", list(games), key="suggest_game",
+                                  format_func=lambda i: guru_library.game_label(games[i]))
+        elif name:
+            st.caption("No BoardGameGeek game matches that name. Try another spelling.")
+
+        col_type, col_edition = st.columns(2)
+        doc_type = col_type.selectbox("Document type", list(guru_library.DOC_TYPES), key="suggest_type",
+                                      format_func=guru_library.DOC_TYPES.get)
+        edition = col_edition.text_input("Edition or version (optional)", key="suggest_edition",
+                                         max_chars=guru_submissions.MAX_EDITION_CHARS)
+        source_url = st.text_input("Source link", key="suggest_link", max_chars=guru_submissions.MAX_LINK_CHARS,
+                                   placeholder="https://... the publisher's page or the BGG Files page").strip()
+        note = st.text_input("Note for the app owner (optional)", key="suggest_note",
+                             max_chars=guru_submissions.MAX_NOTE_CHARS)
+
+    problem = ""
+    if bgg_id is None:
+        problem = "Pick the game of the rulebook you are suggesting."
+    elif not guru_submissions.is_web_link(source_url):
+        problem = "Add the source link: a full web address starting with https://."
+    return {"problem": problem, "file": file, "bgg_id": bgg_id, "doc_type": doc_type,
+            "edition": edition, "source_url": source_url, "note": note}
+
+
+def send_suggestion(suggestion, file_name, data, pages):
+    """Save the suggestion. Returns (sent, message) and never raises, so the chat always starts."""
+    sent = st.session_state.get("suggestions_sent", 0)
+    if sent >= guru_submissions.MAX_PER_VISIT:
+        return False, f"You can suggest up to {guru_submissions.MAX_PER_VISIT} rulebooks per visit."
+    try:
+        result = guru_submissions.submit(
+            DATABASE_URL, data, file_name, pages,
+            **{k: suggestion[k] for k in ("bgg_id", "doc_type", "edition", "source_url", "note")},
+        )
+    except guru_library.DocumentRejected as e:
+        return False, str(e)
+    except Exception as e:
+        print(f"Saving a suggestion failed: {type(e).__name__}")
+        return False, "The library can't be reached right now. Please try again later."
+    st.session_state.suggestions_sent = sent + 1
+    if result["file_saved"]:
+        return True, "Thank you! Your rulebook was sent for review."
+    return True, (f"Thank you! The PDF is over {guru_submissions.MAX_MB} MB or {guru_submissions.MAX_PAGES} pages, "
+                  "so only its details and link were sent for review.")
 
 
 def render_source_bar():
@@ -1103,6 +1186,14 @@ else:
 
 for msg in st.session_state.get("pdf_warnings", []):
     st.warning(msg)
+
+suggestion_result = st.session_state.pop("suggestion_result", None)  # shown once
+if suggestion_result:
+    suggestion_sent, message = suggestion_result
+    if suggestion_sent:
+        st.success(f"📚 {message}")
+    else:
+        st.warning(f"Your rulebook wasn't suggested for the library: {message} You can still chat with it here.")
 
 
 # ---------------------------

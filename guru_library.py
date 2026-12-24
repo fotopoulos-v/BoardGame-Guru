@@ -59,7 +59,7 @@ _TITLE_ORDER = """
 """
 
 
-def _rows_as_dicts(cursor):
+def rows_as_dicts(cursor):
     names = [c.name for c in cursor.description]
     return [dict(zip(names, row)) for row in cursor.fetchall()]
 
@@ -74,6 +74,13 @@ def _parse_vector(text):
 
 # ---------- BGG game list ----------
 
+def game_label(game):
+    """'Wingspan (2019) · BGG #266192', for lists where the user picks the exact game."""
+    year = game["year_published"] or "?"
+    expansion = " · expansion" if game["is_expansion"] else ""
+    return f"{game['title']} ({year}){expansion} · BGG #{game['bgg_id']}"
+
+
 def search_bgg_games(url, query, limit=15):
     """Search all BGG games by name, popular ones first among equally good matches."""
     with connect(url) as conn:
@@ -87,7 +94,7 @@ def search_bgg_games(url, query, limit=15):
             """,
             {"q": query.strip(), "limit": limit},
         )
-        return _rows_as_dicts(cursor)
+        return rows_as_dicts(cursor)
 
 
 def get_bgg_game(url, bgg_id):
@@ -97,7 +104,7 @@ def get_bgg_game(url, bgg_id):
             "from bgg_games where bgg_id = %s",
             (bgg_id,),
         )
-        rows = _rows_as_dicts(cursor)
+        rows = rows_as_dicts(cursor)
     return rows[0] if rows else None
 
 
@@ -122,7 +129,7 @@ def list_library_games(url, query="", limit=30):
             """,
             {"q": query, "limit": limit},
         )
-        return _rows_as_dicts(cursor)
+        return rows_as_dicts(cursor)
 
 
 def get_game_documents(url, bgg_id, status="approved"):
@@ -136,7 +143,7 @@ def get_game_documents(url, bgg_id, status="approved"):
             """,
             (bgg_id, status),
         )
-        return _rows_as_dicts(cursor)
+        return rows_as_dicts(cursor)
 
 
 def load_chunks(url, document_ids):
@@ -172,7 +179,7 @@ def find_document_by_sha(url, sha256):
             "join bgg_games g on g.bgg_id = d.bgg_id where d.sha256 = %s",
             (sha256,),
         )
-        rows = _rows_as_dicts(cursor)
+        rows = rows_as_dicts(cursor)
     return rows[0] if rows else None
 
 
@@ -191,24 +198,31 @@ def read_pdf(data):
     return hashlib.sha256(data).hexdigest(), pages
 
 
+def process_pdf(data, embed):
+    """Turn a PDF into what the library stores: (sha256, page texts, chunks, embeddings)."""
+    sha256, pages = read_pdf(data)
+    chunks = guru_text.chunk_pages(pages)
+    return sha256, pages, chunks, embed([c["text"] for c in chunks])
+
+
 def store_pdf(url, data, embed, *, bgg_id, title, doc_type, edition, source_url, is_current,
               progress=lambda message: None):
     """Process a PDF and add it to the library as an approved document.
 
     `embed` turns a list of chunk texts into normalised float32 vectors, so the app can use
     its cached model and scripts their own. Raises DocumentRejected for duplicates and
-    unreadable PDFs. Returns {"id", "pages", "chunks"}.
+    unreadable PDFs; a PDF that was only ever a rejected suggestion can be added. Returns {"id", "pages", "chunks"}.
     """
     sha256 = hashlib.sha256(data).hexdigest()
     duplicate = find_document_by_sha(url, sha256)
-    if duplicate:
+    if duplicate and duplicate["status"] == "pending":
+        raise DocumentRejected(f"This exact PDF is waiting for your review, for {duplicate['game']}. "
+                               "Approve it in the Pending view of the admin page.")
+    if duplicate and duplicate["status"] == "approved":
         raise DocumentRejected(f"This exact PDF is already stored as '{duplicate['title']}' for "
-                               f"{duplicate['game']} ({duplicate['status']}).")
-    progress("Reading the PDF...")
-    sha256, pages = read_pdf(data)
-    progress("Splitting into chunks and building embeddings...")
-    chunks = guru_text.chunk_pages(pages)
-    embeddings = embed([c["text"] for c in chunks])
+                               f"{duplicate['game']}.")
+    progress("Reading the PDF and building embeddings...")
+    sha256, pages, chunks, embeddings = process_pdf(data, embed)
     progress("Saving to the database...")
     document_id = add_document(
         url, bgg_id=bgg_id, title=title, doc_type=doc_type, edition=edition, source_url=source_url,
@@ -220,8 +234,12 @@ def store_pdf(url, data, embed, *, bgg_id, title, doc_type, edition, source_url,
 
 def add_document(url, *, bgg_id, title, doc_type, edition, source_url, is_current, sha256,
                  pages, chunks, embeddings, embedding_model, status="approved"):
-    """Store a processed document with its page texts and chunks, in one transaction."""
+    """Store a processed document with its page texts and chunks, in one transaction.
+
+    Replaces the leftover row of a rejected suggestion of the same PDF, if there is one.
+    """
     with connect(url) as conn:
+        conn.execute("delete from documents where sha256 = %s and status = 'rejected'", (sha256,))
         document_id = conn.execute(
             """
             insert into documents (bgg_id, title, doc_type, edition, is_current, source_url, sha256,
@@ -233,26 +251,31 @@ def add_document(url, *, bgg_id, title, doc_type, edition, source_url, is_curren
             (bgg_id, title, doc_type, edition or None, is_current, source_url or None, sha256,
              len(pages), status, status == "approved", embedding_model),
         ).fetchone()[0]
-        with conn.cursor() as cursor:
-            cursor.executemany(
-                "insert into document_pages (document_id, page_number, text) values (%s, %s, %s)",
-                [(document_id, number, text) for number, text in enumerate(pages, start=1)],
-            )
-            cursor.executemany(
-                """
-                insert into chunks (document_id, chunk_index, page_start, page_end, text, embedding)
-                values (%s, %s, %s, %s, %s, %s::vector)
-                """,
-                [
-                    (document_id, i, c["page_start"], c["page_end"], c["text"], _vector_literal(e))
-                    for i, (c, e) in enumerate(zip(chunks, embeddings))
-                ],
-            )
+        insert_text(conn, document_id, pages, chunks, embeddings)
     return document_id
 
 
+def insert_text(conn, document_id, pages, chunks, embeddings):
+    """Store a document's page texts and chunks, as part of the caller's transaction."""
+    with conn.cursor() as cursor:
+        cursor.executemany(
+            "insert into document_pages (document_id, page_number, text) values (%s, %s, %s)",
+            [(document_id, number, text) for number, text in enumerate(pages, start=1)],
+        )
+        cursor.executemany(
+            """
+            insert into chunks (document_id, chunk_index, page_start, page_end, text, embedding)
+            values (%s, %s, %s, %s, %s, %s::vector)
+            """,
+            [
+                (document_id, i, c["page_start"], c["page_end"], c["text"], _vector_literal(e))
+                for i, (c, e) in enumerate(zip(chunks, embeddings))
+            ],
+        )
+
+
 def list_documents(url):
-    """Every document with its game and chunk count, for the admin page."""
+    """Every approved document with its game and chunk count, for the admin page."""
     with connect(url) as conn:
         cursor = conn.execute(
             """
@@ -261,10 +284,11 @@ def list_documents(url):
                    d.status, d.submitted_at,
                    (select count(*) from chunks c where c.document_id = d.id) as num_chunks
             from documents d join bgg_games g on g.bgg_id = d.bgg_id
+            where d.status = 'approved'
             order by g.title, d.is_current desc, d.doc_type, d.title
             """
         )
-        return _rows_as_dicts(cursor)
+        return rows_as_dicts(cursor)
 
 
 def update_document(url, document_id, *, title, doc_type, edition, source_url, is_current):

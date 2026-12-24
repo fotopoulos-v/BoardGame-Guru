@@ -14,12 +14,14 @@ import streamlit as st
 
 import guru_cache
 import guru_library
+import guru_submissions
 
 DEFAULT_TITLES = guru_library.DEFAULT_TITLES
 
 
 VIEW_ADD = "➕ Add a document"
 VIEW_LIBRARY = "📚 Library"
+VIEW_PENDING = "📥 Pending"
 SOURCE_HELP = (
     "Where the PDF officially comes from. Users get this link, never the PDF. Use the publisher's page "
     "if it is online. If the publisher has closed, use a BGG Files page for the game, or a Wayback Machine "
@@ -74,15 +76,23 @@ def render(url):
 
     col_view, col_out = st.columns([4, 1], vertical_alignment="center")
     with col_view:
-        view = st.radio("View", [VIEW_ADD, VIEW_LIBRARY], horizontal=True,
+        view = st.radio("View", [VIEW_ADD, VIEW_LIBRARY, VIEW_PENDING], horizontal=True,
                         label_visibility="collapsed", key="admin_view", on_change=_close_edit)
     with col_out:
         if st.button("Sign out", key="admin_sign_out"):
             st.session_state.pop("admin_ok", None)
             st.rerun()
 
+    # Not in the radio's own label: Streamlit resets a radio when one of its labels changes.
+    if view != VIEW_PENDING:
+        waiting = guru_submissions.count_pending(url)
+        if waiting:
+            st.info(f"📥 {waiting} suggested rulebook(s) waiting in the Pending view.")
+
     if view == VIEW_ADD:
         _add_document(url)
+    elif view == VIEW_PENDING:
+        _pending(url)
     elif st.session_state.get("admin_edit_game"):
         _edit_page(url, st.session_state.admin_edit_game)
     else:
@@ -111,12 +121,6 @@ def _signed_in():
 
 
 # ---------- Add a document ----------
-
-def _game_label(game):
-    year = game["year_published"] or "?"
-    expansion = " · expansion" if game["is_expansion"] else ""
-    return f"{game['title']} ({year}){expansion} · BGG #{game['bgg_id']}"
-
 
 def _next_game():
     """Start over with an empty game search."""
@@ -152,7 +156,7 @@ def _add_document(url):
     if not games:
         st.warning("No BGG game matches that name. Try another spelling.")
         return
-    labels = {g["bgg_id"]: _game_label(g) for g in games}
+    labels = {g["bgg_id"]: guru_library.game_label(g) for g in games}
     bgg_id = st.selectbox("2. Pick the exact game", list(labels), format_func=labels.get, key="admin_game")
     game = next(g for g in games if g["bgg_id"] == bgg_id)
 
@@ -279,10 +283,9 @@ def _doc_name(doc):
     """Short visible name of a document, with its official link."""
     marker = "✅" if doc["is_current"] else "🗄️"
     edition = f" ({escape(doc['edition'])})" if doc["edition"] else ""
-    status = "" if doc["status"] == "approved" else f" <b>{doc['status'].upper()}</b>"
     link = (f" <a href='{escape(doc['source_url'])}' target='_blank' title='{_link_kind(doc)}'>↗</a>"
             if doc["source_url"] else " <span title='No source link'>⚠️</span>")
-    return f"{marker} {escape(doc['title'])}{edition}{status}{link}"
+    return f"{marker} {escape(doc['title'])}{edition}{link}"
 
 
 def _details_tooltip(docs):
@@ -295,6 +298,117 @@ def _details_tooltip(docs):
                      f"{doc['num_pages']} pages · {doc['num_chunks']} chunks · {state} · {doc['status']}"
                      + ("" if doc["source_url"] else " · no source link"))
     return "&#10;".join(escape(line, quote=True) for line in lines)  # &#10; = line break in a tooltip
+
+
+# ---------- Pending submissions ----------
+
+def _pending(url):
+    """Review the rulebooks users suggested, one at a time."""
+    flash = st.session_state.pop("admin_flash", None)
+    if flash:
+        st.success(flash)
+    pending = guru_submissions.list_pending(url)
+    if not pending:
+        st.info("Nothing is waiting for review.")
+        return
+
+    by_id = {p["id"]: p for p in pending}
+    if st.session_state.get("admin_pending_pick") not in by_id:
+        st.session_state.pop("admin_pending_pick", None)  # reviewed since it was picked
+    st.caption(f"{len(pending)} of at most {guru_submissions.MAX_WAITING} waiting, oldest first")
+    picked = st.radio(
+        "Submission", list(by_id), label_visibility="collapsed", key="admin_pending_pick",
+        format_func=lambda i: f"{by_id[i]['game']} · {guru_library.DOC_TYPES[by_id[i]['doc_type']]} · "
+                              f"{by_id[i]['submitted_at']:%d %b %Y}",
+    )
+    with st.container(border=True):
+        _review(url, by_id[picked])
+
+
+def _review(url, item):
+    key = item["id"]
+    has_file = item["file_size"] is not None
+    col_image, col_text = st.columns([1, 9], vertical_alignment="center")
+    with col_image:
+        if item["thumbnail"]:
+            st.image(item["thumbnail"], width=48)
+    size = f"{item['file_size'] / 1e6:.1f} MB" if has_file else "PDF too large, not kept"
+    col_text.markdown(
+        f"<div class='admin-game'>{escape(item['game'])} ({item['year_published'] or '?'})</div>"
+        f"<div class='admin-doc'>{item['num_pages']} pages · {size} · "
+        f"<a href='https://boardgamegeek.com/boardgame/{item['bgg_id']}' target='_blank'>BGG ↗</a> · "
+        f"<a href='{escape(item['source_url'] or '')}' target='_blank' rel='noopener noreferrer'>Source link ↗</a></div>",
+        unsafe_allow_html=True,
+    )
+    if item["submitter_note"]:
+        st.text(f"Note from the user: {item['submitter_note']}")  # plain text: written by a stranger
+
+    documents = guru_library.get_game_documents(url, item["bgg_id"])
+    if documents:
+        st.caption("Already in the library for this game: " + ", ".join(escape(d["title"]) for d in documents))
+
+    replacement = None
+    if has_file:
+        st.download_button("📄 Open the PDF", data=lambda: guru_submissions.get_pending_pdf(url, key),
+                           file_name=item["file_name"], mime="application/pdf",
+                           key=f"admin_pending_pdf_{key}", on_click="ignore")
+    else:
+        replacement = st.file_uploader("Download the PDF from the source link and add it here",
+                                       type=["pdf"], key=f"admin_pending_file_{key}")
+
+    game = {"bgg_id": item["bgg_id"], "title": item["game"]}
+    query = st.text_input("Wrong game? Search for the right one", key=f"admin_pending_game_{key}",
+                          placeholder="Leave empty to keep the game above")
+    if query.strip():
+        games = {g["bgg_id"]: g for g in guru_library.search_bgg_games(url, query)}
+        if not games:
+            st.warning("No BGG game matches that name. Try another spelling.")
+            return
+        game = games[st.selectbox("Correct game", list(games), key=f"admin_pending_new_game_{key}",
+                                  format_func=lambda i: guru_library.game_label(games[i]))]
+
+    with st.form(f"admin_review_{key}"):
+        types = list(guru_library.DOC_TYPES)
+        doc_type = st.radio("Document type", types, index=types.index(item["doc_type"]),
+                            format_func=guru_library.DOC_TYPES.get, horizontal=True)
+        col_title, col_edition = st.columns(2)
+        title = col_title.text_input("Title (shown in citations)", placeholder="Empty = the type, e.g. FAQ")
+        edition = col_edition.text_input("Edition or version", value=item["edition"] or "")
+        source_url = st.text_input("Source link", value=item["source_url"] or "", help=SOURCE_HELP)
+        is_current = st.checkbox("Current version (untick for an older edition you want to keep)", value=True)
+        col_approve, col_reject = st.columns(2)
+        approved = col_approve.form_submit_button("✅ Approve")
+        rejected = col_reject.form_submit_button("🚫 Reject")
+        st.caption("Both delete the stored PDF. A rejected file can't be suggested again, but you can still add it.")
+
+    if rejected:
+        done = guru_submissions.reject(url, key)
+        st.session_state.admin_flash = (f"🚫 Rejected the suggestion for {item['game']}." if done
+                                        else "This submission was already reviewed.")
+        st.rerun()
+    if approved and _valid_link(source_url.strip()):
+        _approve(url, item, game, replacement, title=title.strip() or DEFAULT_TITLES[doc_type], doc_type=doc_type,
+                 edition=edition.strip(), source_url=source_url.strip(), is_current=is_current)
+
+
+def _approve(url, item, game, replacement, **details):
+    if item["file_size"] is None and replacement is None:
+        st.error("Add the PDF first: it was too large to keep with the suggestion.")
+        return
+    with st.status(f"Adding '{details['title']}' for {game['title']}...", expanded=True) as status:
+        try:
+            result = guru_submissions.approve(
+                url, item["id"], lambda texts: guru_cache.embed_chunks(tuple(texts)), bgg_id=game["bgg_id"],
+                data=replacement.getvalue() if replacement else None, progress=status.write, **details,
+            )
+        except guru_library.DocumentRejected as e:
+            status.update(label="Not added", state="error")
+            st.error(str(e))
+            return
+    guru_cache.clear_library_caches()
+    st.session_state.admin_flash = (f"✅ Added '{details['title']}' for {game['title']}: "
+                                    f"{result['pages']} pages, {result['chunks']} chunks.")
+    st.rerun()
 
 
 # ---------- Edit page ----------

@@ -52,6 +52,11 @@ def library_chunks(url, document_ids):
     return guru_library.load_chunks(url, document_ids)
 
 
+@st.cache_data(show_spinner=False, ttl=3600, max_entries=200)
+def search_bgg_games(url, query):
+    return guru_library.search_bgg_games(url, query)
+
+
 def clear_library_caches():
     library_games.clear()
     library_documents.clear()
