@@ -27,6 +27,7 @@ If you enjoy it, consider showing your support - it helps keep the Guru online a
 ✅ Pick your game from a library of ready-to-use rulebooks, or upload your own PDFs  
 ✅ Ask questions in natural English — no keywords needed  
 ✅ Ask by voice with the microphone button (speech recognition by Groq Whisper)  
+✅ Listen to the answers, read aloud by your browser's own voice  
 ✅ Follow-up questions keep the context of the conversation  
 ✅ Answers stream in as they are written  
 ✅ AI retrieves relevant passages using semantic search (FAISS + embeddings)  
@@ -60,7 +61,7 @@ Here’s what happens behind the scenes:
 | Purpose | Model | Library |
 |----------|--------|----------|
 | Embeddings | `all-MiniLM-L6-v2` | `sentence-transformers` |
-| Voice questions | `whisper-large-v3-turbo` (100 recordings a day on Groq's free plan) | Groq API |
+| Voice questions | `whisper-large-v3`, then `whisper-large-v3-turbo` (100 recordings a day each on Groq's free plan) | Groq API |
 | Chat / Reasoning | `openai/gpt-oss-120b` | via `groq` API |
 | Vector Indexing | FAISS | `faiss-cpu` |
 

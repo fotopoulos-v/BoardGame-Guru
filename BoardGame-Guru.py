@@ -206,6 +206,15 @@ st.markdown(
     header[data-testid="stHeader"] { background: transparent !important; }
 
     /* Sticky game name */
+    /* 🔊 Listen under each answer */
+    .guru-listen {
+        background: transparent; color: #B9A9CC; border: 1px solid #531DB3; border-radius: 14px;
+        padding: 3px 12px; font-size: 13px; cursor: pointer;
+    }
+    .guru-listen::before { content: "🔊 Listen"; }
+    .guru-listen.speaking::before { content: "⏹ Stop"; }
+    .guru-listen:hover, .guru-listen.speaking { color: #FFB703; border-color: #FFB703; }
+    .no-speech .guru-listen { display: none; }  /* browsers without a voice */
     /* "Request removal": a small text link, not a green button */
     .st-key-removal_link div[data-testid="stButton"] > button {
         background: none !important; border: none !important; box-shadow: none !important; transform: none !important;
@@ -804,6 +813,8 @@ def chat_ui():
             if msg["role"] == "assistant":
                 st.empty()  # the spinner's slot: without it the last answer shows twice during the next one
             st.write(msg["content"])
+            if msg["role"] == "assistant":
+                _listen_button(msg["content"])
 
     # Generate only when the last message is from the user
     if st.session_state.messages and st.session_state.messages[-1]["role"] == "user":
@@ -814,7 +825,14 @@ def chat_ui():
                 stream = _rag_stream(question, history)
                 first_piece = next(stream, "")
             answer = _show_streamed_answer(first_piece, stream)
+            _listen_button(answer)
         st.session_state.messages.append({"role": "assistant", "content": answer})
+
+
+def _listen_button(answer):
+    """A 🔊 button that reads the answer aloud in the browser, see assets/listen.html."""
+    if not _is_error_message(answer):
+        st.html('<button type="button" class="guru-listen" title="Read this answer aloud, or stop"></button>')
 
 
 def _show_streamed_answer(first_piece, stream):
@@ -1313,6 +1331,7 @@ query, voice_problem = _question_from(
 if query:
     st.session_state.messages.append({"role": "user", "content": query})
 
+st.html("assets/listen.html", unsafe_allow_javascript=True)  # makes the Listen buttons work
 st.html("assets/chat_scroll.html", unsafe_allow_javascript=True)  # lets the reader scroll up during an answer
 chat_ui()
 if voice_problem:

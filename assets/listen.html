@@ -1,0 +1,80 @@
+<script>
+// The 🔊 Listen buttons: read an answer aloud with the browser's own voice (free, nothing is sent
+// by the app). One click handler serves every button; the text is taken from the answer on the page.
+(() => {
+  if (!("speechSynthesis" in window)) {
+    document.documentElement.classList.add("no-speech");
+    return;
+  }
+  if (window.guruListen) return;
+  window.guruListen = true;
+  const synth = window.speechSynthesis;
+  synth.getVoices();  // some browsers load the list only after the first call
+  let playing = null;
+
+  function stop() {
+    if (playing) playing.classList.remove("speaking");
+    playing = null;
+    synth.cancel();
+  }
+
+  function pickVoice() {
+    const english = synth.getVoices().filter((v) => /^en/i.test(v.lang));
+    const score = (v) => (/natural|neural|premium|enhanced|siri/i.test(v.name) ? 4 : 0)
+      + (/google/i.test(v.name) ? 2 : 0) + (/^en[-_](us|gb)/i.test(v.lang) ? 1 : 0)
+      - (/espeak|compact/i.test(v.name) ? 3 : 0);
+    return english.sort((a, b) => score(b) - score(a))[0] || null;
+  }
+
+  // The answer as sentences, without page references and symbols that sound odd aloud.
+  function sentences(message) {
+    const parts = [];
+    message.querySelectorAll('[data-testid="stMarkdownContainer"]').forEach((block) => {
+      const items = block.querySelectorAll("p, li, h1, h2, h3, h4, h5, h6, tr");
+      items.forEach((el) => {
+        if (el.querySelector("p, li")) return;  // its inner lines are read on their own
+        const cells = el.tagName === "TR" ? [...el.children].map((c) => c.textContent).join(", ") : el.textContent;
+        parts.push(cells);
+      });
+    });
+    return parts
+      .map((t) => t
+        .replace(/[(\[][^()\[\]]*\bpp?\.\s*\d[^()\[\]]*[)\]]/gi, "")
+        .replace(/\bpp?\.\s*(\d+)/gi, "page $1")
+        .replace(/[*_#`|▌•→]/g, " ")
+        .replace(/\p{Extended_Pictographic}/gu, "")
+        .replace(/\s+/g, " ").replace(/\s+([.,;:!?])/g, "$1").trim())
+      .filter((t) => /[a-z0-9]/i.test(t))
+      // Short pieces: Chrome stops in the middle of long ones.
+      .flatMap((t) => t.match(/.{1,200}(?:[.!?;:,](?=\s|$)|\s|$)/g) || [t]);
+  }
+
+  function start(button) {
+    stop();
+    const message = button.closest('[data-testid="stChatMessage"]');
+    const pieces = message ? sentences(message) : [];
+    if (!pieces.length) return;
+    playing = button;
+    button.classList.add("speaking");
+    const voice = pickVoice();
+    pieces.forEach((text, i) => {
+      const speech = new SpeechSynthesisUtterance(text);
+      speech.lang = voice ? voice.lang : "en-US";
+      if (voice) speech.voice = voice;
+      if (i === pieces.length - 1) speech.onend = () => { if (playing === button) stop(); };
+      speech.onerror = (e) => { if (playing === button && !/interrupted|canceled/.test(e.error)) stop(); };
+      synth.speak(speech);
+    });
+  }
+
+  document.addEventListener("click", (e) => {
+    const button = e.target.closest(".guru-listen");
+    if (button) {
+      if (playing === button) stop(); else start(button);
+    } else if (playing && e.target.closest('[data-testid="stChatInputMicButton"], [data-testid="stButton"]')) {
+      stop();  // don't talk into a recording, or after the chat was reset or changed
+    }
+  }, true);
+  window.addEventListener("pagehide", stop);
+})();
+</script>

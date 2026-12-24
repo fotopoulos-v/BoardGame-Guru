@@ -10,7 +10,9 @@ import numpy as np
 import requests
 
 API_URL = "https://api.groq.com/openai/v1/audio/transcriptions"
-MODEL = "whisper-large-v3-turbo"  # free limit: 100 recordings a day for the whole app
+# The first is more accurate; the second takes over when it is used up or unavailable.
+# Free limit: 100 recordings a day each, for the whole app.
+MODELS = ("whisper-large-v3", "whisper-large-v3-turbo")
 TIMEOUT = 30
 MIN_SECONDS = 0.5
 MAX_SECONDS = 60
@@ -44,26 +46,30 @@ def _check_recording(audio):
 def transcribe(api_key, audio, game=""):
     """Return the text of a WAV recording in English, or raise VoiceError.
 
-    The game's name helps Whisper spell it and expect rules questions.
+    The hint (the game's name and common rules words) makes Whisper expect a rules question.
     """
     _check_recording(audio)
-    hint = f"A question about the rules of the board game {game}." if game else "A question about board game rules."
-    try:
-        response = requests.post(
-            API_URL,
-            headers={"Authorization": f"Bearer {api_key}"},
-            files={"file": ("question.wav", audio, "audio/wav")},
-            data={"model": MODEL, "language": "en", "temperature": "0", "prompt": hint},
-            timeout=TIMEOUT,
-        )
-    except requests.RequestException as e:
-        print(f"Transcription failed: {type(e).__name__}")
-        raise VoiceError("Voice questions can't be reached right now. Please type your question.") from e
+    about = f" about {game}" if game else ""
+    hint = f"Board game rules question{about}. Words: setup, solo game, turn, phase, cards, dice, tokens, scoring."
+    for model in MODELS:
+        try:
+            response = requests.post(
+                API_URL,
+                headers={"Authorization": f"Bearer {api_key}"},
+                files={"file": ("question.wav", audio, "audio/wav")},
+                data={"model": model, "language": "en", "temperature": "0", "prompt": hint},
+                timeout=TIMEOUT,
+            )
+        except requests.RequestException as e:
+            print(f"Transcription failed: {type(e).__name__}")
+            raise VoiceError("Voice questions can't be reached right now. Please type your question.") from e
+        if response.ok:
+            break
+        print(f"Transcription with {model} refused: HTTP {response.status_code}")
     if response.status_code == 429:
         raise VoiceError("The free limit for voice questions has been reached. "
                          "Please type your question, or try voice again later.")
     if not response.ok:
-        print(f"Transcription refused: HTTP {response.status_code}")
         raise VoiceError("Voice questions aren't working right now. Please type your question.")
     text = response.json().get("text", "").strip()
     if not text or text == hint:
