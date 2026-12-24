@@ -14,6 +14,7 @@ import streamlit as st
 
 import guru_cache
 import guru_library
+import guru_removals
 import guru_submissions
 
 DEFAULT_TITLES = guru_library.DEFAULT_TITLES
@@ -22,6 +23,7 @@ DEFAULT_TITLES = guru_library.DEFAULT_TITLES
 VIEW_ADD = "➕ Add a document"
 VIEW_LIBRARY = "📚 Library"
 VIEW_PENDING = "📥 Pending"
+VIEW_REMOVALS = "⚠️ Removals"
 SOURCE_HELP = (
     "Where the PDF officially comes from. Users get this link, never the PDF. Use the publisher's page "
     "if it is online. If the publisher has closed, use a BGG Files page for the game, or a Wayback Machine "
@@ -76,7 +78,7 @@ def render(url):
 
     col_view, col_out = st.columns([4, 1], vertical_alignment="center")
     with col_view:
-        view = st.radio("View", [VIEW_ADD, VIEW_LIBRARY, VIEW_PENDING], horizontal=True,
+        view = st.radio("View", [VIEW_ADD, VIEW_LIBRARY, VIEW_PENDING, VIEW_REMOVALS], horizontal=True,
                         label_visibility="collapsed", key="admin_view", on_change=_close_edit)
     with col_out:
         if st.button("Sign out", key="admin_sign_out"):
@@ -88,11 +90,17 @@ def render(url):
         waiting = guru_submissions.count_pending(url)
         if waiting:
             st.info(f"📥 {waiting} suggested rulebook(s) waiting in the Pending view.")
+    if view != VIEW_REMOVALS:
+        requests = guru_removals.count_requests(url)
+        if requests:
+            st.warning(f"⚠️ {requests} removal request(s) waiting in the Removals view.")
 
     if view == VIEW_ADD:
         _add_document(url)
     elif view == VIEW_PENDING:
         _pending(url)
+    elif view == VIEW_REMOVALS:
+        _removals(url)
     elif st.session_state.get("admin_edit_game"):
         _edit_page(url, st.session_state.admin_edit_game)
     else:
@@ -409,6 +417,33 @@ def _approve(url, item, game, replacement, **details):
     st.session_state.admin_flash = (f"✅ Added '{details['title']}' for {game['title']}: "
                                     f"{result['pages']} pages, {result['chunks']} chunks.")
     st.rerun()
+
+
+# ---------- Removal requests ----------
+
+def _removals(url):
+    requests = guru_removals.list_requests(url)
+    if not requests:
+        st.info("There are no removal requests.")
+        return
+    st.caption("Delete the documents if the request is right, answer by email, then mark it as handled.")
+    for r in requests:
+        with st.container(border=True):
+            st.markdown(f"<div class='admin-game'>{escape(r['game'])} ({r['year_published'] or '?'})</div>"
+                        f"<div class='admin-doc'>{r['created_at']:%d %b %Y} · "
+                        f"{r['num_documents']} document(s) in the library</div>", unsafe_allow_html=True)
+            st.text(r["reason"])  # plain text: written by a stranger
+            st.text(f"Email: {r['contact_email']}")
+            col_open, col_done = st.columns(2)
+            col_open.button("✏️ Open its documents", key=f"admin_removal_open_{r['id']}",
+                            on_click=_open_game_documents, args=(r["bgg_id"],), disabled=not r["num_documents"])
+            col_done.button("✅ Mark as handled", key=f"admin_removal_done_{r['id']}",
+                            on_click=guru_removals.close_request, args=(url, r["id"]))
+
+
+def _open_game_documents(bgg_id):
+    st.session_state.admin_view = VIEW_LIBRARY
+    st.session_state.admin_edit_game = bgg_id
 
 
 # ---------- Edit page ----------

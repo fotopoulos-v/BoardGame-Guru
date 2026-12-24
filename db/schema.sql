@@ -89,3 +89,14 @@ create table if not exists daily_usage (
     requests        integer not null default 0,
     primary key (usage_date, provider)
 );
+
+
+-- Requests from publishers or authors to take a game's rulebook out of the library.
+-- Deleted once handled, together with the contact address.
+create table if not exists removal_requests (
+    id              bigint generated always as identity primary key,
+    bgg_id          integer not null references bgg_games (bgg_id),
+    reason          text not null,
+    contact_email   text not null,
+    created_at      timestamptz not null default now()
+);

@@ -126,7 +126,7 @@ Every document needs a source link, which users get instead of the PDF. Use the 
 
 When users upload their own PDF, they can tick a box to suggest it for the library. They pick the BGG game and must give a source link. Suggestions wait in the **Pending** view of the admin page, where you can open the PDF, correct the details, and approve or reject it. Nothing appears in the library before you approve it.
 
-The PDF is stored only while it waits. Scanned, non-English and already known PDFs are refused. For a PDF over 50 MB or 150 pages, or when the waiting PDFs already take 300 MB, only the details and link are saved, and you add the file when approving. At most 15 suggestions can wait at a time, and 3 can be sent per visit. The limits are at the top of `guru_submissions.py`.
+The PDF is stored only while it waits. Scanned, non-English and already known PDFs are refused. For a PDF over 100 MB or 150 pages, or when the waiting PDFs already take 300 MB, only the details and link are saved, and you add the file when approving. At most 15 suggestions can wait at a time, and 3 can be sent per visit. The limits are at the top of `guru_submissions.py`.
 
 To get a Telegram message for each suggestion, create a bot with @BotFather, send it any message, and add its token and your chat id to the secrets. Without them suggestions still arrive on the admin page:
 
@@ -135,6 +135,10 @@ To get a Telegram message for each suggestion, create a bot with @BotFather, sen
 bot_token = "..."
 chat_id = "..."
 ```
+
+### Removal requests
+
+Publishers and authors can use the "Request removal" link on the start page. Requests appear in the **Removals** view of the admin page, with a Telegram alert that leaves out the email address and the reason. Nothing is removed automatically. Marking a request as handled deletes it, including the email address. This needs the `removal_requests` table: run `python scripts/setup_db.py` once.
 
 ### Adding many rulebooks at once
 

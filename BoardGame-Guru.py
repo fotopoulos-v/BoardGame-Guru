@@ -9,6 +9,7 @@ import streamlit as st
 import guru_cache
 import guru_db
 import guru_library
+import guru_removals
 import guru_submissions
 import guru_telegram
 import guru_text
@@ -204,6 +205,12 @@ st.markdown(
     header[data-testid="stHeader"] { background: transparent !important; }
 
     /* Sticky game name */
+    /* "Request removal": a small text link, not a green button */
+    .st-key-removal_link div[data-testid="stButton"] > button {
+        background: none !important; border: none !important; box-shadow: none !important; transform: none !important;
+        width: auto !important; height: auto !important; min-height: 0 !important; padding: 0 !important;
+    }
+    .st-key-removal_link div[data-testid="stButton"] p { font-size: 13px !important; font-weight: 400 !important; color: #B9A9CC !important; text-decoration: underline; }
     .sticky-game-name { position: sticky; top: 0; background-color:#08010D; color:#FFB703; padding:5px; z-index:1000; font-size: 40px; font-weight: bold; }
 
     </style>
@@ -793,6 +800,8 @@ def chat_ui():
     """Renders chat history and generates answer as a fragment — no full-page flash."""
     for msg in st.session_state.messages:
         with st.chat_message(msg["role"]):
+            if msg["role"] == "assistant":
+                st.empty()  # the spinner's slot: without it the last answer shows twice during the next one
             st.write(msg["content"])
 
     # Generate only when the last message is from the user
@@ -1158,6 +1167,49 @@ def send_suggestion(suggestion, file_name, data, pages):
                   "so the app owner will get it from your source link.")
 
 
+@st.dialog("Request removal of a rulebook")
+def removal_dialog():
+    if st.session_state.pop("removal_sent", False):
+        st.success("Thank you. Your request was sent, and we will answer by email.")
+        return
+    try:
+        games = {g["bgg_id"]: g for g in guru_cache.library_games(DATABASE_URL)}
+    except Exception as e:
+        print(f"Library list failed: {type(e).__name__}")
+        st.warning("The library can't be reached right now. Please try again later.")
+        return
+    st.caption("For publishers and authors. The app owner reads every request.")
+    with st.form("removal_form", border=False):
+        bgg_id = st.selectbox("Game", list(games), index=None, placeholder="Pick or type the game's name",
+                              format_func=lambda i: f"{games[i]['title']} ({games[i]['year_published'] or '?'})")
+        reason = st.text_area("Reason, and your role (for example publisher or author)",
+                              max_chars=guru_removals.MAX_REASON_CHARS)
+        email = st.text_input("Your email", max_chars=guru_removals.MAX_EMAIL_CHARS)
+        st.caption("Your email is used only to answer this request and is deleted once it is handled.")
+        submitted = st.form_submit_button("Send request")
+    if not submitted:
+        return
+    sent = st.session_state.get("removals_sent", 0)
+    if sent >= guru_removals.MAX_PER_VISIT:
+        st.error(f"You can send up to {guru_removals.MAX_PER_VISIT} requests per visit.")
+        return
+    try:
+        guru_removals.add_request(DATABASE_URL, bgg_id=bgg_id, reason=reason, contact_email=email)
+    except guru_removals.RequestRefused as e:
+        st.error(str(e))
+        return
+    except Exception as e:
+        print(f"Saving a removal request failed: {type(e).__name__}")
+        st.error("The request couldn't be saved right now. Please try again later.")
+        return
+    st.session_state.removals_sent = sent + 1
+    # Without the email address or the reason, which may contain personal details.
+    guru_telegram.notify(st.secrets.get("telegram", {}),
+                         f"⚠️ Removal request\n{games[bgg_id]['title']}\n\nRead it: {ADMIN_URL}")
+    st.session_state.removal_sent = True
+    st.rerun(scope="fragment")
+
+
 def render_source_bar():
     """One compact line saying what the Guru is reading, with a button to change it."""
     game = st.session_state.active_game
@@ -1202,6 +1254,11 @@ else:
             f'width="100" alt="Powered by BGG"></a>',
             unsafe_allow_html=True,
         )
+    if DATABASE_URL:
+        with st.container(key="removal_link"):
+            if st.button("Rights holder? Request removal of a rulebook", key="removal_open"):
+                st.session_state.pop("removal_sent", None)
+                removal_dialog()
     st.stop()  # the chat appears once rulebooks are loaded
 
 for msg in st.session_state.get("pdf_warnings", []):
@@ -1231,4 +1288,5 @@ query = st.chat_input("Ask a question about the rules:")
 if query:
     st.session_state.messages.append({"role": "user", "content": query})
 
+st.html("assets/chat_scroll.html", unsafe_allow_javascript=True)  # lets the reader scroll up during an answer
 chat_ui()

@@ -16,7 +16,7 @@ import guru_text
 from guru_db import connect
 from guru_library import DocumentRejected
 
-MAX_MB = 50
+MAX_MB = 100
 MAX_PAGES = 150
 MAX_STORED_MB = 300  # all waiting PDFs together: the free database holds 1 GB
 MAX_WAITING = 15     # submissions waiting for review, from all users together

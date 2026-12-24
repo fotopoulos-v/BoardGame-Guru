@@ -1,0 +1,50 @@
+<script>
+// Streamlit keeps a chat at the bottom while an answer is being written, and pulls the page
+// back down when the reader scrolls up. This ignores Streamlit's own scrolling from the moment
+// the reader scrolls up until they return to the bottom or send a new question.
+(() => {
+  const box = document.querySelector('[data-testid="stAppScrollToBottomContainer"]');
+  if (!box || box.dataset.readerScroll) return;
+  box.dataset.readerScroll = "on";
+
+  const native = Object.getOwnPropertyDescriptor(Element.prototype, "scrollTop");
+  const position = () => native.get.call(box);
+  let reading = false;
+  Object.defineProperty(box, "scrollTop", {
+    configurable: true,
+    get: position,
+    set(value) { if (!reading) native.set.call(box, value); },
+  });
+
+  const scrollingUp = () => { if (position() > 0) reading = true; };
+  const follow = () => { reading = false; };
+  const passive = { passive: true };
+
+  box.addEventListener("wheel", (e) => { if (e.deltaY < 0) scrollingUp(); }, passive);
+  let touchY = 0;
+  box.addEventListener("touchstart", (e) => { touchY = e.touches[0].clientY; }, passive);
+  box.addEventListener("touchmove", (e) => { if (e.touches[0].clientY > touchY + 3) scrollingUp(); }, passive);
+  box.addEventListener("pointerdown", (e) => {  // dragging the scrollbar
+    if (e.target === box && e.offsetX >= box.clientWidth) scrollingUp();
+  });
+  document.addEventListener("keydown", (e) => {
+    if (!box.isConnected) return;
+    const typing = e.target.closest && e.target.closest("textarea, input");
+    if (typing) {
+      if (e.key === "Enter" && e.target.closest('[data-testid="stChatInput"]')) follow();
+    } else if (["PageUp", "Home", "ArrowUp"].includes(e.key)) {
+      scrollingUp();
+    }
+  }, true);
+  box.addEventListener("click", (e) => {
+    if (e.target.closest('[data-testid="stChatInputSubmitButton"]')) follow();
+  }, true);
+
+  let last = position();
+  box.addEventListener("scroll", () => {
+    const now = position();
+    if (now > last && box.scrollHeight - box.clientHeight - now < 150) follow();  // back at (or near) the bottom
+    last = now;
+  }, passive);
+})();
+</script>
