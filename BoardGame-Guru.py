@@ -180,16 +180,20 @@ st.markdown(
     .st-key-library_selected div[data-testid="stButton"] p,
     .st-key-source_bar div[data-testid="stButton"] p { white-space: nowrap; }
     /* Sidebar usage counters: one framed card per provider, each in its own color */
-    .st-key-usage_groq, .st-key-usage_gemini {
+    .st-key-usage_groq, .st-key-usage_gemini, .st-key-usage_voice {
         border: 2px solid; border-radius: 10px; padding: 10px 12px; gap: 0.3rem !important;
     }
     .st-key-usage_groq { border-color: #F55036; }
     .st-key-usage_gemini { border-color: #4285F4; }
+    .st-key-usage_voice { border-color: #14B8A6; }
     .st-key-usage_groq div[data-testid="stProgress"] div[role="progressbar"] > div > div > div { background-color: #F55036 !important; }
     .st-key-usage_gemini div[data-testid="stProgress"] div[role="progressbar"] > div > div > div { background-color: #4285F4 !important; }
+    .st-key-usage_voice div[data-testid="stProgress"] div[role="progressbar"] > div > div > div { background-color: #14B8A6 !important; }
     .st-key-usage_groq div[data-testid="stMarkdownContainer"],
+    .st-key-usage_voice div[data-testid="stMarkdownContainer"],
     .st-key-usage_gemini div[data-testid="stMarkdownContainer"],
     .st-key-usage_groq div[data-testid="stCaptionContainer"],
+    .st-key-usage_voice div[data-testid="stCaptionContainer"],
     .st-key-usage_gemini div[data-testid="stCaptionContainer"] { margin-bottom: 0 !important; }
 
     /* Game image in the sidebar: centred, as large as the sidebar allows */
@@ -491,7 +495,7 @@ GROQ_TOKENS_PER_DAY = 200_000  # Groq free-tier limit
 # Google limits free requests (not tokens) per day and shows the number only in AI Studio,
 # so it is set by hand in the secrets. Without it the app shows a plain count.
 GEMINI_REQUESTS_PER_DAY = int(gemini_cfg.get("daily_requests") or 0)
-USAGE_TIMEZONES = {"Groq": "UTC", "Gemini": "America/Los_Angeles"}  # each provider's day
+USAGE_TIMEZONES = {"Groq": "UTC", "Voice": "UTC", "Gemini": "America/Los_Angeles"}  # each provider's day
 
 
 def _usage_day(provider):
@@ -529,8 +533,8 @@ def _reset_time_greek(provider):
     return midnight.astimezone(ZoneInfo("Europe/Athens")).strftime("%H:%M")
 
 
-def render_daily_usage(provider, limit, unit):
-    st.markdown(f"**{provider}** · free {unit} today")
+def render_daily_usage(provider, limit, unit, title=None):
+    st.markdown(f"**{title or provider}** · free {unit} today")
     usage = load_daily_usage(provider)
     if usage is None:
         st.caption("Usage counter is unavailable right now.")
@@ -541,7 +545,11 @@ def render_daily_usage(provider, limit, unit):
         st.progress(share, text=f"{used:,} of {limit:,} ({share * 100:.1f}%)")
     else:
         st.markdown(f"{used:,} used")
-    st.caption(f"Resets at {_reset_time_greek(provider)} Greek time")
+    reset = _reset_time_greek(provider)
+    if provider == "Voice":  # Groq gives back a recording every few minutes, not all at midnight
+        st.caption(f"Refills little by little · count restarts at {reset} Greek time")
+    else:
+        st.caption(f"Resets at {reset} Greek time")
 
 
 with st.sidebar:
@@ -552,6 +560,9 @@ with st.sidebar:
     if "Groq" in AVAILABLE_PROVIDERS:
         with st.container(key="usage_groq"):
             render_daily_usage("Groq", GROQ_TOKENS_PER_DAY, "tokens")
+    if GROQ_API_KEY:
+        with st.container(key="usage_voice"):
+            render_daily_usage("Voice", guru_voice.REQUESTS_PER_DAY, "recordings", "🎤 Voice")
     if "Gemini" in AVAILABLE_PROVIDERS:
         with st.container(key="usage_gemini"):
             render_daily_usage("Gemini", GEMINI_REQUESTS_PER_DAY, "requests")
@@ -1318,7 +1329,8 @@ def _question_from(submission):
     name = game["title"] if game else st.session_state.get("loaded_name", "")
     st.toast("Listening to your question...", icon="🎤")  # visible wherever the chat is scrolled to
     try:
-        spoken = guru_voice.transcribe(GROQ_API_KEY, recording.getvalue(), name)
+        spoken = guru_voice.transcribe(GROQ_API_KEY, recording.getvalue(), name,
+                                       on_request=lambda: record_daily_usage("Voice", 0))
     except guru_voice.VoiceError as e:
         return typed, str(e)
     return f"{typed} {spoken}".strip(), ""

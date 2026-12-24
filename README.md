@@ -110,6 +110,8 @@ api_key = "..."
 daily_requests = 20   # example: use your own number
 ```
 
+**Voice** recordings have their own counter: 200 a day, 100 for each of the two Whisper models. Groq refills this limit gradually during the day, so the counter shows how much voice is used rather than exactly what is left.
+
 The app counts only its own questions, so use of the same Google project elsewhere is not included.
 
 ### Library admin page

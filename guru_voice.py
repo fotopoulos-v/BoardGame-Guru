@@ -13,6 +13,15 @@ API_URL = "https://api.groq.com/openai/v1/audio/transcriptions"
 # The first is more accurate; the second takes over when it is used up or unavailable.
 # Free limit: 100 recordings a day each, for the whole app.
 MODELS = ("whisper-large-v3", "whisper-large-v3-turbo")
+REQUESTS_PER_DAY = 100 * len(MODELS)
+# Words Whisper is told to expect, so "meeples" isn't heard as "metals". Whisper reads at
+# most 224 tokens of hint (about 800 letters), so keep the list to words it may mishear.
+GAME_WORDS = (
+    "setup, solo game, turn order, phase, upkeep, cards, deck, hand, discard pile, draw, draft, "
+    "mulligan, tableau, dice, reroll, d6, tokens, meeple, pawn, miniatures, tiles, hex, board, "
+    "worker placement, resources, mana, loot, melee, line of sight, initiative, cooldown, exhaust, "
+    "trick, trump, meld, expansion, victory points, tiebreaker, scoring"
+)
 TIMEOUT = 30
 MIN_SECONDS = 0.5
 MAX_SECONDS = 60
@@ -43,14 +52,15 @@ def _check_recording(audio):
             raise VoiceError("No sound was recorded. Check your microphone, or type your question.")
 
 
-def transcribe(api_key, audio, game=""):
+def transcribe(api_key, audio, game="", on_request=None):
     """Return the text of a WAV recording in English, or raise VoiceError.
 
-    The hint (the game's name and common rules words) makes Whisper expect a rules question.
+    The hint (the game's name and GAME_WORDS) makes Whisper expect a rules question.
+    on_request is called once when Groq accepts a recording, to count it against the free limit.
     """
     _check_recording(audio)
     about = f" about {game}" if game else ""
-    hint = f"Board game rules question{about}. Words: setup, solo game, turn, phase, cards, dice, tokens, scoring."
+    hint = f"Board game rules question{about}. Words: {GAME_WORDS}."
     for model in MODELS:
         try:
             response = requests.post(
@@ -71,6 +81,8 @@ def transcribe(api_key, audio, game=""):
                          "Please type your question, or try voice again later.")
     if not response.ok:
         raise VoiceError("Voice questions aren't working right now. Please type your question.")
+    if on_request:
+        on_request()
     text = response.json().get("text", "").strip()
     if not text or text == hint:
         raise VoiceError("No words were recognised. Please try again or type your question.")
