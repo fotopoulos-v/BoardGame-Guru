@@ -13,6 +13,7 @@ import guru_removals
 import guru_submissions
 import guru_telegram
 import guru_text
+import guru_voice
 from difflib import SequenceMatcher
 from html import escape
 from PIL import Image
@@ -1281,12 +1282,38 @@ st.markdown(
     "<h3 style='color:#00FFFF; margin:0; padding:0;'>💬 Chat with the Guru</h3>",
     unsafe_allow_html=True,
 )
-st.caption(f"Active provider: {st.session_state.llm_provider}")
+st.caption(f"Active provider: {st.session_state.llm_provider}"
+           + (" · 🎤 You can ask by voice, in English. Recordings are sent to Groq to become text; "
+              "this app doesn't keep them." if GROQ_API_KEY else ""))
+
+
+def _question_from(submission):
+    """(question, problem) from the chat box: typed text, a recording, or both."""
+    if not submission:
+        return "", ""
+    if isinstance(submission, str):  # no microphone without a Groq key
+        return submission.strip(), ""
+    typed, recording = submission.text.strip(), submission.audio
+    if recording is None:
+        return typed, ""
+    game = st.session_state.active_game
+    name = game["title"] if game else st.session_state.get("loaded_name", "")
+    st.toast("Listening to your question...", icon="🎤")  # visible wherever the chat is scrolled to
+    try:
+        spoken = guru_voice.transcribe(GROQ_API_KEY, recording.getvalue(), name)
+    except guru_voice.VoiceError as e:
+        return typed, str(e)
+    return f"{typed} {spoken}".strip(), ""
+
 
 # Chat input at the main script level so Streamlit keeps it sticky at the bottom.
-query = st.chat_input("Ask a question about the rules:")
+# With a Groq key it also has a microphone button.
+query, voice_problem = _question_from(
+    st.chat_input("Ask a question about the rules:", accept_audio=bool(GROQ_API_KEY)))
 if query:
     st.session_state.messages.append({"role": "user", "content": query})
 
 st.html("assets/chat_scroll.html", unsafe_allow_javascript=True)  # lets the reader scroll up during an answer
 chat_ui()
+if voice_problem:
+    st.warning(f"🎤 {voice_problem}")
