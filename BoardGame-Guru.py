@@ -502,13 +502,18 @@ def _usage_day(provider):
     return datetime.now(ZoneInfo(USAGE_TIMEZONES[provider])).date()
 
 
-@st.cache_data(ttl=60, show_spinner=False)
+@st.cache_data(ttl=guru_cache.QUIET_TTL, show_spinner=False, max_entries=10)
+def _cached_daily_usage(provider, day):
+    """Raises if the database can't be reached, so that a failure is never kept."""
+    return guru_db.get_daily_usage(DATABASE_URL, provider, day)
+
+
 def load_daily_usage(provider):
     """(tokens, requests) used today, or None if the database can't be reached."""
     if not DATABASE_URL:
         return None
     try:
-        return guru_db.get_daily_usage(DATABASE_URL, provider, _usage_day(provider))
+        return _cached_daily_usage(provider, _usage_day(provider))
     except Exception as e:
         print(f"Could not read token usage: {type(e).__name__}")
         return None
@@ -520,7 +525,7 @@ def record_daily_usage(provider, tokens):
         return
     try:
         guru_db.add_daily_usage(DATABASE_URL, provider, tokens, _usage_day(provider))
-        load_daily_usage.clear()
+        _cached_daily_usage.clear()
     except Exception as e:
         print(f"Could not record token usage: {type(e).__name__}")
 

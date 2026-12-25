@@ -12,6 +12,11 @@ import guru_library
 
 EMBEDDING_MODEL_NAME = guru_library.EMBEDDING_MODEL_NAME
 
+# For data that every page run needs. Streamlit's hosting runs the whole script every
+# 5 minutes as a health check; shorter caching would keep the Neon database awake all day
+# and use up its free compute hours. The app clears these caches when it changes the data.
+QUIET_TTL = 6 * 3600
+
 
 @st.cache_resource(show_spinner=False)
 def load_embedding_model():
@@ -35,7 +40,7 @@ def build_faiss_index(embeddings):
     return index
 
 
-@st.cache_data(show_spinner=False, ttl=300, max_entries=10)
+@st.cache_data(show_spinner=False, ttl=QUIET_TTL, max_entries=10)
 def library_games(url):
     """Every game in the library, for the searchable picker."""
     return guru_library.list_library_games(url, limit=5000)
