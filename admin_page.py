@@ -138,8 +138,15 @@ def _next_game():
 
 
 def _same_game():
-    """Add another document for the game just used."""
-    st.session_state.pop("admin_last_added", None)
+    """Add another document for the game just used.
+
+    The search box and game picker were not on the "Added" page, so Streamlit forgot their
+    values. Without putting them back, the form is lost when it is submitted.
+    """
+    added = st.session_state.pop("admin_last_added", None)
+    if added:
+        st.session_state.admin_game_query = added["query"]
+        st.session_state.admin_game = added["bgg_id"]
 
 
 def _add_document(url):
@@ -225,6 +232,7 @@ def _store_document(url, game, doc_type, title, edition, source_url, is_current,
 
     st.session_state.admin_last_added = {
         "title": title, "game": game["title"], "pages": result["pages"], "chunks": result["chunks"],
+        "bgg_id": game["bgg_id"], "query": st.session_state.admin_game_query,
     }
     st.rerun()
 
