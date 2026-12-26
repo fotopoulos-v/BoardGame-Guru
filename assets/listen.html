@@ -9,7 +9,6 @@
   if (window.guruListen) return;
   window.guruListen = true;
   const synth = window.speechSynthesis;
-  synth.getVoices();  // some browsers load the list only after the first call
   let playing = null;
 
   function stop() {
@@ -18,13 +17,33 @@
     synth.cancel();
   }
 
+  // eSpeak, the robotic voice of most Linux systems. Firefox doesn't name it: there it is any
+  // voice that comes from the system's speech service (speechd).
+  const isBasic = (v) => /espeak/i.test(v.name) || /moz-tts:speechd/i.test(v.voiceURI);
+
   function pickVoice() {
     const english = synth.getVoices().filter((v) => /^en/i.test(v.lang));
     const score = (v) => (/natural|neural|premium|enhanced|siri/i.test(v.name) ? 4 : 0)
       + (/google/i.test(v.name) ? 2 : 0) + (/^en[-_](us|gb)/i.test(v.lang) ? 1 : 0)
-      - (/espeak|compact/i.test(v.name) ? 3 : 0);
+      - (isBasic(v) || /compact/i.test(v.name) ? 3 : 0)
+      // eSpeak lists hundreds of novelty variants ("English (America)+Robosoft8"): take a plain one.
+      - (isBasic(v) && v.name.includes("+") ? 2 : 0) + (isBasic(v) && /^en[-_]us$/i.test(v.lang) ? 1 : 0);
     return english.sort((a, b) => score(b) - score(a))[0] || null;
   }
+
+  // Shows the tip about other browsers next to the button when eSpeak is the best voice here.
+  function checkVoice() {
+    const voice = pickVoice();
+    document.documentElement.classList.toggle("basic-voice", !!voice && isBasic(voice));
+  }
+  // Browsers load the list after the first call, and Firefox on Linux takes several seconds for its
+  // thousands of voices: look again a few times, and once the list has stopped changing.
+  [0, 2000, 6000, 15000].forEach((wait) => setTimeout(checkVoice, wait));
+  let settled;
+  synth.addEventListener?.("voiceschanged", () => {
+    clearTimeout(settled);
+    settled = setTimeout(checkVoice, 500);
+  });
 
   // The answer as sentences, without page references and symbols that sound odd aloud.
   function sentences(message) {

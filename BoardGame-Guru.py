@@ -219,6 +219,10 @@ st.markdown(
     .guru-listen.speaking::before { content: "⏹ Stop"; }
     .guru-listen:hover, .guru-listen.speaking { color: #FFB703; border-color: #FFB703; }
     .no-speech .guru-listen { display: none; }  /* browsers without a voice */
+    /* Tip under the newest answer, only where the browser has just a robotic voice */
+    .guru-voice-tip { display: none; color: #B9A9CC; font-size: 13px; margin-left: 10px; }
+    .basic-voice .guru-voice-tip { display: inline; }
+    div:has([data-testid="stChatMessage"]):has(~ div [data-testid="stChatMessage"]) .guru-voice-tip { display: none; }
     /* "Request removal": a small text link, not a green button */
     .st-key-removal_link div[data-testid="stButton"] > button {
         background: none !important; border: none !important; box-shadow: none !important; transform: none !important;
@@ -848,7 +852,8 @@ def chat_ui():
 def _listen_button(answer):
     """A 🔊 button that reads the answer aloud in the browser, see assets/listen.html."""
     if not _is_error_message(answer):
-        st.html('<button type="button" class="guru-listen" title="Read this answer aloud, or stop"></button>')
+        st.html('<button type="button" class="guru-listen" title="Read this answer aloud, or stop"></button>'
+                '<span class="guru-voice-tip">For a better voice, open this page in Chrome or Edge.</span>')
 
 
 def _show_streamed_answer(first_piece, stream):
