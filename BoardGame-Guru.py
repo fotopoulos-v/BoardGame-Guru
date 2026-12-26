@@ -70,6 +70,19 @@ st.markdown(
         margin-bottom: 2px !important;
     }
 
+    /* Open drop-down lists: a framed box that stands out from the page */
+    div[data-baseweb="popover"]:has([data-testid="stSelectboxVirtualDropdown"]) { background: transparent !important; }
+    div[data-baseweb="popover"]:has([data-testid="stSelectboxVirtualDropdown"]) > div {
+        margin: 6px 0; border: 1px solid #FFB703; border-radius: 10px; overflow: hidden;
+        background-color: #1B0B2B !important; box-shadow: 0 8px 24px rgba(0, 0, 0, 0.6);
+    }
+    ul[data-testid="stSelectboxVirtualDropdown"] { background-color: #1B0B2B !important; }
+    ul[data-testid="stSelectboxVirtualDropdown"] li[role="option"] { background-color: transparent !important; }
+    /* The current choice when the list opens, then the row under the mouse or the arrow keys */
+    ul[data-testid="stSelectboxVirtualDropdown"] li[role="option"][aria-selected="true"] { background-color: #531DB3 !important; }
+    ul[data-testid="stSelectboxVirtualDropdown"] li[aria-selected="true"],
+    ul[data-testid="stSelectboxVirtualDropdown"] li[aria-selected="true"] * { color: #FFB703 !important; font-weight: 600; }
+
     /* Optional: reduce spacing for markdown separators */
     section[data-testid="stSidebar"] hr {
         margin-top: 4px !important;
