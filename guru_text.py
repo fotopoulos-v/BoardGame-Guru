@@ -31,6 +31,9 @@ _GLYPH_CODE = re.compile(
     rf"|(?P<name>[A-Za-z]+){_STYLE}"
     r")"
 )
+# Letters stored as one joined character (the "ff" of "effect"): the search model can't read them.
+# Some fonts add a space per joined letter inside the word, so "ffi" is followed by three of them.
+_JOINED_LETTERS = re.compile("[\ufb00-\ufb02\ufb05\ufb06](?: {2}(?=[a-z]))?|[\ufb03\ufb04](?: {3}(?=[a-z]))?")
 
 
 def _glyph_text(match):
@@ -42,26 +45,27 @@ def _glyph_text(match):
     chars = [chr(int(digits[i:i + 4], 16)) for i in range(0, len(digits), 4)]
     # Every kind of space becomes a plain one. Control, private-use and half characters have no
     # readable form, and Postgres can't store some of them.
-    text = "".join(
+    return "".join(
         " " if unicodedata.category(c) == "Zs" else "" if unicodedata.category(c)[0] == "C" else c
         for c in chars
     )
-    return unicodedata.normalize("NFKC", text) if "\ufb00" <= text <= "\ufb06" else text  # a single joined character -> "fi"
 
 
-def clean_glyph_codes(text):
-    """Replace the character names pypdf leaves in the text with the characters they stand for."""
-    return _GLYPH_CODE.sub(_glyph_text, text) if "/" in text else text
+def clean_text(text):
+    """Repair what pypdf gets wrong: leftover character names and joined letters."""
+    if "/" in text:
+        text = _GLYPH_CODE.sub(_glyph_text, text)
+    return _JOINED_LETTERS.sub(lambda m: unicodedata.normalize("NFKC", m[0].rstrip(" ")), text)
 
 
 def extract_pages(pdf_bytes):
     """Return the text of each page, in order (index 0 = page 1).
 
     NUL characters, which some PDFs contain, are removed: Postgres text can't store them.
-    Leftover character names are turned into the characters they stand for.
+    Leftover character names and joined letters are turned into normal letters.
     """
     reader = PdfReader(BytesIO(pdf_bytes))
-    return [clean_glyph_codes((page.extract_text() or "").replace("\x00", "")) for page in reader.pages]
+    return [clean_text((page.extract_text() or "").replace("\x00", "")) for page in reader.pages]
 
 
 def is_scanned(pages):
