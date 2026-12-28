@@ -4,6 +4,7 @@ warnings.filterwarnings('ignore', message='.*resume_download.*')
 import os
 import base64
 import io
+import re
 import time
 import streamlit as st
 import guru_cache
@@ -869,6 +870,30 @@ def _listen_button(answer):
                 '<span class="guru-voice-tip">For a better voice, open this page in Chrome or Edge.</span>')
 
 
+# The line-break tag some models write, or the start of one still arriving at the end of the text.
+_BR_TAG = re.compile(r"[ \t]*<br\s*/?>[ \t]*", re.IGNORECASE)
+_UNFINISHED_BR_TAG = re.compile(r"[ \t]*<(?:b(?:r\s*/?)?)?$", re.IGNORECASE)
+
+
+def _tidy_line_breaks(answer):
+    """Replace the <br> tags models put in answers, which Streamlit would show as plain text.
+
+    A table row must stay on one line, so there the parts are separated by bullets instead.
+    HTML stays switched off: an uploaded PDF could make the model write any tag.
+    """
+    if "<" not in answer:
+        return answer
+    lines = []
+    for line in answer.split("\n"):
+        if "|" in line:
+            line = re.sub(rf"(?:{_BR_TAG.pattern})+(?=\||$)", " ", line, flags=re.IGNORECASE)  # nothing follows
+            line = re.sub(rf"(?:{_BR_TAG.pattern})+(?:[-–—•*]\s+)?", " • ", line, flags=re.IGNORECASE)
+        else:
+            line = _BR_TAG.sub("  \n", line)
+        lines.append(line)
+    return "\n".join(lines)
+
+
 def _show_streamed_answer(first_piece, stream):
     """Show the answer as it arrives and return the full text.
 
@@ -881,8 +906,9 @@ def _show_streamed_answer(first_piece, stream):
         answer += piece
         now = time.monotonic()
         if now - last_update > 0.05:  # redraw at most ~20 times a second
-            placeholder.markdown(answer + " ▌")
+            placeholder.markdown(_tidy_line_breaks(_UNFINISHED_BR_TAG.sub("", answer)) + " ▌")
             last_update = now
+    answer = _tidy_line_breaks(answer)
     placeholder.markdown(answer)
     return answer
 
