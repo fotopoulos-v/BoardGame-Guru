@@ -51,7 +51,7 @@ Here’s what happens behind the scenes:
 2. **BoardGame Guru** extracts text and splits it into chunks.  
 3. Each chunk is **embedded** using the `all-MiniLM-L6-v2` model.  
 4. A **FAISS vector database** stores these embeddings for efficient similarity search.  
-5. When you ask a question, the top matching passages are retrieved and sent to the **Groq LLM (`openai/gpt-oss-120b`)**.  
+5. When you ask a question, the top matching passages are retrieved and sent to **GPT-6 Luna (OpenAI)**. If it can't answer, Groq (`openai/gpt-oss-120b`) and then Gemini step in.  
 6. The model answers **only** using the content from your uploaded PDFs.
 
 ---
@@ -62,7 +62,7 @@ Here’s what happens behind the scenes:
 |----------|--------|----------|
 | Embeddings | `all-MiniLM-L6-v2` | `sentence-transformers` |
 | Voice questions | `whisper-large-v3`, then `whisper-large-v3-turbo` (100 recordings a day each on Groq's free plan) | Groq API |
-| Chat / Reasoning | `openai/gpt-oss-120b` | via `groq` API |
+| Chat / Reasoning | `gpt-6-luna`, then `openai/gpt-oss-120b`, then `gemini-3.5-flash-lite` | OpenAI, Groq and Gemini APIs |
 | Vector Indexing | FAISS | `faiss-cpu` |
 
 ---

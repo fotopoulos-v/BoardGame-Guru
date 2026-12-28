@@ -284,9 +284,6 @@ if "pdfs_processed" not in st.session_state:
 if "processing_pdfs" not in st.session_state:
     st.session_state.processing_pdfs = False
 
-if "llm_provider" not in st.session_state:
-    st.session_state.llm_provider = "Groq"
-
 # ---------------------------
 # LLM provider setup
 # ---------------------------
@@ -300,24 +297,25 @@ GROQ_MODEL = groq_cfg.get("model") or os.getenv("GROQ_MODEL", "openai/gpt-oss-12
 
 OPENAI_API_KEY = openai_cfg.get("api_key") or os.getenv("OPENAI_API_KEY", "")
 OPENAI_API_URL = "https://api.openai.com/v1/responses"
-OPENAI_MODEL = openai_cfg.get("model") or os.getenv("OPENAI_MODEL", "gpt-4.1-mini")
+OPENAI_MODEL = openai_cfg.get("model") or os.getenv("OPENAI_MODEL", "gpt-6-luna")
 
 GEMINI_API_KEY = gemini_cfg.get("api_key") or os.getenv("GEMINI_API_KEY", "")
 GEMINI_API_URL = "https://generativelanguage.googleapis.com/v1beta/models/"
 GEMINI_MODEL = gemini_cfg.get("model") or os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
 
+# In order of preference: the first is the default, the others step in when it fails.
 AVAILABLE_PROVIDERS = []
-if GROQ_API_KEY:
-    AVAILABLE_PROVIDERS.append("Groq")
 if OPENAI_API_KEY:
     AVAILABLE_PROVIDERS.append("OpenAI")
+if GROQ_API_KEY:
+    AVAILABLE_PROVIDERS.append("Groq")
 if GEMINI_API_KEY:
     AVAILABLE_PROVIDERS.append("Gemini")
 
 if not AVAILABLE_PROVIDERS:
     AVAILABLE_PROVIDERS = ["Groq"]
 
-if st.session_state.llm_provider not in AVAILABLE_PROVIDERS:
+if st.session_state.get("llm_provider") not in AVAILABLE_PROVIDERS:
     st.session_state.llm_provider = AVAILABLE_PROVIDERS[0]
 
 # ---------------------------
@@ -591,7 +589,7 @@ with st.sidebar:
             render_daily_usage("Gemini", GEMINI_REQUESTS_PER_DAY, "requests")
 
 
-REQUEST_TIMEOUT = 90  # seconds
+REQUEST_TIMEOUT = (10, 45)  # seconds to connect, and to wait for the next piece of the answer
 HISTORY_TURNS = 2  # previous question/answer pairs sent along for follow-up questions
 BUSY_RETRY_DELAY = 2  # seconds to wait before the single retry when a provider is overloaded (503)
 TOP_K = 10  # rulebook chunks sent to the model per question
@@ -656,15 +654,19 @@ def _record_groq_usage(usage):
 
 
 def _stream_responses_api(provider, url, api_key, model, prompt, max_tokens, temperature, track_usage=False):
-    """Stream text from an OpenAI-style Responses API (used by both Groq and OpenAI)."""
+    """Stream text from an OpenAI-style Responses API (used by both Groq and OpenAI).
+
+    A temperature of None is left out of the request.
+    """
     headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
     payload = {
         "model": model,
         "input": prompt,
         "max_output_tokens": max_tokens,
-        "temperature": temperature,
         "stream": True,
     }
+    if temperature is not None:
+        payload["temperature"] = temperature
     try:
         with _post_stream(url, headers, payload) as response:
             if response.status_code != 200:
@@ -703,12 +705,13 @@ def groq_stream(prompt, max_tokens=250, temperature=0):
     )
 
 
-def openai_stream(prompt, max_tokens=250, temperature=0):
+def openai_stream(prompt, max_tokens=250, temperature=None):
     if not OPENAI_API_KEY:
         yield "❌ OpenAI API key is missing. Add openai.api_key in Streamlit secrets or set OPENAI_API_KEY."
         return
+    # GPT-6 Luna refuses requests that set a temperature.
     yield from _stream_responses_api(
-        "OpenAI", OPENAI_API_URL, OPENAI_API_KEY, OPENAI_MODEL, prompt, max_tokens, temperature
+        "OpenAI", OPENAI_API_URL, OPENAI_API_KEY, OPENAI_MODEL, prompt, max_tokens, temperature=None
     )
 
 
@@ -750,12 +753,30 @@ def gemini_stream(prompt, max_tokens=250, temperature=0):
         yield f"❌ Network error while contacting Gemini ({type(e).__name__}). Please try again."
 
 
+PROVIDER_STREAMS = {"OpenAI": openai_stream, "Groq": groq_stream, "Gemini": gemini_stream}
+
+
 def llm_stream(prompt, max_tokens=250, temperature=0):
-    if st.session_state.llm_provider == "OpenAI":
-        return openai_stream(prompt, max_tokens=max_tokens, temperature=temperature)
-    if st.session_state.llm_provider == "Gemini":
-        return gemini_stream(prompt, max_tokens=max_tokens, temperature=temperature)
-    return groq_stream(prompt, max_tokens=max_tokens, temperature=temperature)
+    """Stream the answer from the chosen provider, or from the next one that works.
+
+    A provider that fails sends an error message as its first piece. st.session_state.answer_note
+    says when another provider answered. If all of them fail, the chosen one's error is shown.
+    """
+    chosen = st.session_state.llm_provider
+    st.session_state.answer_note = ""
+    chosen_error = ""
+    for provider in [chosen] + [p for p in AVAILABLE_PROVIDERS if p != chosen]:
+        stream = PROVIDER_STREAMS[provider](prompt, max_tokens=max_tokens, temperature=temperature)
+        first_piece = next(stream, "")
+        if first_piece and not _is_error_message(first_piece):
+            if provider != chosen:
+                st.session_state.answer_note = f"Answered by {provider}, because {chosen} isn't available right now."
+            yield first_piece
+            yield from stream
+            return
+        print(f"{provider} failed to answer")
+        chosen_error = chosen_error or first_piece
+    yield chosen_error or "⚠️ No answer arrived. Please try again."
 
 
 def _is_error_message(text):
@@ -849,6 +870,8 @@ def chat_ui():
             st.write(msg["content"])
             if msg["role"] == "assistant":
                 _listen_button(msg["content"])
+                if msg.get("note"):
+                    st.caption(msg["note"])
 
     # Generate only when the last message is from the user
     if st.session_state.messages and st.session_state.messages[-1]["role"] == "user":
@@ -860,7 +883,10 @@ def chat_ui():
                 first_piece = next(stream, "")
             answer = _show_streamed_answer(first_piece, stream)
             _listen_button(answer)
-        st.session_state.messages.append({"role": "assistant", "content": answer})
+            note = st.session_state.get("answer_note", "")
+            if note:
+                st.caption(note)
+        st.session_state.messages.append({"role": "assistant", "content": answer, "note": note})
 
 
 def _listen_button(answer):
