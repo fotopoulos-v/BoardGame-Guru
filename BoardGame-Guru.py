@@ -867,7 +867,7 @@ def chat_ui():
         with st.chat_message(msg["role"]):
             if msg["role"] == "assistant":
                 st.empty()  # the spinner's slot: without it the last answer shows twice during the next one
-            st.write(msg["content"])
+            st.markdown(_show_dollars(msg["content"]))
             if msg["role"] == "assistant":
                 _listen_button(msg["content"])
                 if msg.get("note"):
@@ -920,6 +920,15 @@ def _tidy_line_breaks(answer):
     return "\n".join(lines)
 
 
+# What to leave alone (code, already escaped signs, real formulas like $\rightarrow$), or a $ sign to escape.
+_KEEP_OR_DOLLAR = re.compile(r"(`+).*?\1|\\\$|\$(?=\S)[^$\n]*\\[A-Za-z]+[^$\n]*(?<=\S)\$|(?P<dollar>\$)", re.DOTALL)
+
+
+def _show_dollars(text):
+    """Escape $ signs for display: Streamlit would show the text between two prices as a formula."""
+    return _KEEP_OR_DOLLAR.sub(lambda m: r"\$" if m["dollar"] else m[0], text)
+
+
 def _show_streamed_answer(first_piece, stream):
     """Show the answer as it arrives and return the full text.
 
@@ -932,10 +941,10 @@ def _show_streamed_answer(first_piece, stream):
         answer += piece
         now = time.monotonic()
         if now - last_update > 0.05:  # redraw at most ~20 times a second
-            placeholder.markdown(_tidy_line_breaks(_UNFINISHED_BR_TAG.sub("", answer)) + " ▌")
+            placeholder.markdown(_show_dollars(_tidy_line_breaks(_UNFINISHED_BR_TAG.sub("", answer))) + " ▌")
             last_update = now
     answer = _tidy_line_breaks(answer)
-    placeholder.markdown(answer)
+    placeholder.markdown(_show_dollars(answer))
     return answer
 
 
