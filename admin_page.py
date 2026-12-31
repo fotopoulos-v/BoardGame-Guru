@@ -9,9 +9,11 @@ import hmac
 import time
 from collections import defaultdict
 from html import escape
+from zoneinfo import ZoneInfo
 
 import streamlit as st
 
+import guru_activity
 import guru_cache
 import guru_library
 import guru_removals
@@ -24,6 +26,7 @@ VIEW_ADD = "➕ Add a document"
 VIEW_LIBRARY = "📚 Library"
 VIEW_PENDING = "📥 Pending"
 VIEW_REMOVALS = "⚠️ Removals"
+VIEW_ACTIVITY = "📊 Activity"
 SOURCE_HELP = (
     "Where the PDF officially comes from. Users get this link, never the PDF. Use the publisher's page "
     "if it is online. If the publisher has closed, use a BGG Files page for the game, or a Wayback Machine "
@@ -60,6 +63,14 @@ div[class*="st-key-admin_game_"] div[data-testid="stButton"] > button {
     height: 30px !important; min-height: 30px !important;
     padding: 0 6px !important; font-size: 13px !important; justify-content: center !important;
 }
+/* Activity: plain HTML tables, because Streamlit's own need pyarrow, which fails on Streamlit Cloud */
+.act-totals { display: flex; flex-wrap: wrap; gap: 8px; }
+.act-totals div { flex: 1 1 90px; border: 1px solid #6A2B96; border-radius: 8px; padding: 6px 10px; font-size: 13px; color: #B9A9CC; }
+.act-totals b { display: block; font-size: 24px; line-height: 1.2; color: #FFB703; }
+.act-table { width: 100%; border-collapse: collapse; font-size: 14px; }
+.act-table th, .act-table td { border: none !important; border-bottom: 1px solid #3B2350 !important; padding: 4px 8px !important; text-align: right; }
+.act-table th { color: #B9A9CC; font-weight: 600; }
+.act-table th:first-child, .act-table td:first-child { text-align: left; overflow-wrap: anywhere; }
 </style>
 """
 
@@ -68,7 +79,8 @@ def render(url):
     st.markdown(COMPACT_CSS, unsafe_allow_html=True)
     col_title, col_back = st.columns([3, 1], vertical_alignment="center")
     col_title.markdown("<h3 style='color:#FAFAFA; margin:0;'>🛠️ Library admin</h3>", unsafe_allow_html=True)
-    col_back.markdown("[← Back to the app](/)")
+    col_back.markdown("[← Back to the app](/?uncounted)",
+                      help="Opens the app without counting your own use. Bookmark that address to use it every time.")
 
     if not url:
         st.error("No database is configured. Add [neon] url to the Streamlit secrets.")
@@ -78,7 +90,7 @@ def render(url):
 
     col_view, col_out = st.columns([4, 1], vertical_alignment="center")
     with col_view:
-        view = st.radio("View", [VIEW_ADD, VIEW_LIBRARY, VIEW_PENDING, VIEW_REMOVALS], horizontal=True,
+        view = st.radio("View", [VIEW_ADD, VIEW_LIBRARY, VIEW_PENDING, VIEW_REMOVALS, VIEW_ACTIVITY], horizontal=True,
                         label_visibility="collapsed", key="admin_view", on_change=_close_edit)
     with col_out:
         if st.button("Sign out", key="admin_sign_out"):
@@ -101,6 +113,8 @@ def render(url):
         _pending(url)
     elif view == VIEW_REMOVALS:
         _removals(url)
+    elif view == VIEW_ACTIVITY:
+        _activity(url)
     elif st.session_state.get("admin_edit_game"):
         _edit_page(url, st.session_state.admin_edit_game)
     else:
@@ -447,6 +461,101 @@ def _removals(url):
                             on_click=_open_game_documents, args=(r["bgg_id"],), disabled=not r["num_documents"])
             col_done.button("✅ Mark as handled", key=f"admin_removal_done_{r['id']}",
                             on_click=guru_removals.close_request, args=(url, r["id"]))
+
+
+# ---------- Activity ----------
+
+PERIODS = {"7 days": 7, "30 days": 30, "90 days": 90, "All time": None}
+OUTCOMES = {"answered": "✅ answered", "not_found": "🔍 not in the rulebook", "error": "❌ error",
+            None: "⏳ not finished"}
+OWNER_TIMEZONE = ZoneInfo("Europe/Athens")
+QUESTIONS_PER_PAGE = 25
+
+
+def _table(headers, rows):
+    """An HTML table; every value is escaped, because visitors wrote some of them."""
+    head = "".join(f"<th>{escape(h)}</th>" for h in headers)
+    body = "".join("<tr>" + "".join(f"<td>{escape(str(v))}</td>" for v in row) + "</tr>" for row in rows)
+    st.html(f"<table class='act-table'><thead><tr>{head}</tr></thead><tbody>{body}</tbody></table>")
+
+
+def _reset_question_count():
+    st.session_state.admin_questions_shown = QUESTIONS_PER_PAGE
+
+
+def _show_more_questions():
+    st.session_state.admin_questions_shown += QUESTIONS_PER_PAGE
+
+
+def _activity(url):
+    st.session_state.setdefault("admin_questions_shown", QUESTIONS_PER_PAGE)
+    period = st.radio("Period", list(PERIODS), index=1, horizontal=True, label_visibility="collapsed",
+                      key="admin_activity_period", on_change=_reset_question_count)
+    days = PERIODS[period]
+    data = guru_activity.summary(url, days)
+    totals = data["totals"]
+    if not totals["questions"] and not data["games"] and not data["searches"] and not totals["visits"]:
+        st.info("Nothing recorded in this period yet.")
+        return
+
+    boxes = [("visits", "Visits"), ("questions", "Questions"), ("games", "Library games used"),
+             ("not_found", "Not in the rulebook"), ("errors", "Errors"), ("spoken", "Asked by voice"),
+             ("own_pdf", "About own PDFs")]
+    st.html("<div class='act-totals'>" + "".join(f"<div><b>{totals[k]}</b>{label}</div>" for k, label in boxes)
+            + "</div>")
+    st.caption("A visit is one browser session in which someone opened a game or asked something. "
+               "Your own use isn't counted if you open the app with the link at the top of this page.")
+
+    if data["games"]:
+        st.markdown("**🎲 Games**")
+        _table(["Game", "Opened", "Questions", "Not in the rulebook"],
+               [(g["game"], g["opened"], g["questions"], g["not_found"]) for g in data["games"]])
+    if data["models"]:
+        st.markdown("**🤖 Models**")
+        _table(["Provider", "Chosen", "Answered", "As a backup", "Average time"],
+               [(m["provider"], m["chosen"], m["answered"], m["backup"],
+                 f"{m['seconds']:.1f} s" if m["seconds"] is not None else "–") for m in data["models"]])
+    if data["searches"]:
+        st.markdown("**🔎 Searches with no game found**")
+        _table(["Search", "Visits", "Last time"],
+               [(s["search"], s["visits"], f"{s['last'].astimezone(OWNER_TIMEZONE):%d %b %Y}")
+                for s in data["searches"]])
+
+    shown = st.session_state.admin_questions_shown
+    questions = guru_activity.recent_questions(url, days, shown)
+    if questions:
+        st.markdown("**💬 Recent questions**")
+    for q in questions:
+        _question_box(url, q)
+    if totals["questions"] > shown:
+        st.button("Show more", key="admin_more_questions", on_click=_show_more_questions)
+
+
+def _question_box(url, q):
+    own_pdf = q["source"] == "own_pdf"
+    model = q["model"] or q["chosen_provider"] or "?"
+    if q["answered_by"] and q["answered_by"] != q["chosen_provider"]:
+        model += f" (backup for {q['chosen_provider']})"
+    details = [f"{q['created_at'].astimezone(OWNER_TIMEZONE):%d %b %Y %H:%M}", model]
+    if q["seconds"] is not None:
+        details.append(f"{q['seconds']:.1f} s")
+    details.append(OUTCOMES[q["outcome"]])
+    if q["spoken"]:
+        details.append("🎤 voice")
+    details.append(f"visit {str(q['visit_id'])[:4]}")
+    with st.container(border=True, key=f"admin_game_q_{q['id']}"):
+        col_text, col_delete = st.columns([6, 1], vertical_alignment="center")
+        with col_text:
+            st.markdown(f"<div class='admin-game' style='cursor:auto'>{escape('Own PDF' if own_pdf else q['game'] or '?')}"
+                        f"</div><div class='admin-doc' style='cursor:auto'><small>{escape(' · '.join(details))}</small></div>",
+                        unsafe_allow_html=True)
+            if q["typed"]:
+                st.text(q["typed"])  # plain text: written by a stranger
+            else:
+                st.caption("The question isn't saved for own PDFs." if own_pdf else "Text deleted.")
+        if q["typed"]:
+            col_delete.button("Delete", key=f"admin_erase_{q['id']}", on_click=guru_activity.erase_question,
+                              args=(url, q["id"]), help="Deletes this text for good. The question still counts.")
 
 
 def _open_game_documents(bgg_id):

@@ -100,3 +100,23 @@ create table if not exists removal_requests (
     contact_email   text not null,
     created_at      timestamptz not null default now()
 );
+
+
+-- What visitors do, for the Activity view of the admin page. Kept without a time limit.
+-- visit_id is a random number per browser session: no name, email or IP address is stored.
+create table if not exists activity (
+    id              uuid primary key,
+    created_at      timestamptz not null default now(),
+    visit_id        uuid not null,
+    kind            text not null check (kind in ('open', 'question', 'no_match')),
+    source          text check (source in ('library', 'own_pdf')),
+    bgg_id          integer,                 -- library games only
+    typed           text,                    -- the question or the search; never for a visitor's own PDF
+    spoken          boolean not null default false,
+    chosen_provider text,
+    answered_by     text,                    -- differs from chosen_provider when a backup answered
+    model           text,
+    seconds         real,
+    outcome         text check (outcome in ('answered', 'not_found', 'error'))  -- null: never finished
+);
+create index if not exists activity_created_at_idx on activity (created_at);

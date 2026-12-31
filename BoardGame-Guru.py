@@ -7,6 +7,7 @@ import io
 import re
 import time
 import streamlit as st
+import guru_activity
 import guru_cache
 import guru_db
 import guru_library
@@ -764,11 +765,13 @@ def llm_stream(prompt, max_tokens=250, temperature=0):
     """
     chosen = st.session_state.llm_provider
     st.session_state.answer_note = ""
+    st.session_state.answered_by = None
     chosen_error = ""
     for provider in [chosen] + [p for p in AVAILABLE_PROVIDERS if p != chosen]:
         stream = PROVIDER_STREAMS[provider](prompt, max_tokens=max_tokens, temperature=temperature)
         first_piece = next(stream, "")
         if first_piece and not _is_error_message(first_piece):
+            st.session_state.answered_by = provider
             if provider != chosen:
                 st.session_state.answer_note = f"Answered by {provider}, because {chosen} isn't available right now."
             yield first_piece
@@ -779,8 +782,43 @@ def llm_stream(prompt, max_tokens=250, temperature=0):
     yield chosen_error or "⚠️ No answer arrived. Please try again."
 
 
+PROVIDER_MODELS = {"OpenAI": OPENAI_MODEL, "Groq": GROQ_MODEL, "Gemini": GEMINI_MODEL}
+
+
 def _is_error_message(text):
     return text.startswith(("⚠️", "❌"))
+
+
+# ---------------------------
+# Activity: what visitors use, for the owner's admin page
+# ---------------------------
+def _is_counted():
+    """Not the owner's own use (the ?uncounted address, or signed in as admin), nor tests on this computer."""
+    if not DATABASE_URL or "uncounted" in st.query_params or st.session_state.get("admin_ok"):
+        return False
+    is_local = re.match(r"https?://(localhost|127\.0\.0\.1|\[::1\])([:/]|$)", st.context.url or "")
+    return not is_local or bool(os.getenv("GURU_COUNT_LOCAL"))
+
+
+def record_activity(kind, **details):
+    """Save what this visitor did, without who they are. Never delays or breaks the app."""
+    if not _is_counted():
+        return
+    if "visit_id" not in st.session_state:
+        st.session_state.visit_id = guru_activity.new_id()
+    if kind != "no_match":
+        game = st.session_state.active_game
+        details.update(source="library" if game else "own_pdf", bgg_id=game["bgg_id"] if game else None)
+    guru_activity.record(DATABASE_URL, kind=kind, visit_id=st.session_state.visit_id, **details)
+
+
+def record_missing_game(search):
+    """Save a search that found no game, once per visit."""
+    search = search.strip().lower()
+    noted = st.session_state.setdefault("missing_searches", set())
+    if len(search) >= 3 and search not in noted and len(noted) < guru_activity.MAX_SEARCHES_PER_VISIT:
+        noted.add(search)
+        record_activity("no_match", typed=search)
 
 
 def _recent_history(history):
@@ -875,13 +913,23 @@ def chat_ui():
 
     # Generate only when the last message is from the user
     if st.session_state.messages and st.session_state.messages[-1]["role"] == "user":
-        question = st.session_state.messages[-1]["content"]
+        asked = st.session_state.messages[-1]
+        question = asked["content"]
+        # Saved now and completed below, so a question whose visitor leaves early is kept too.
+        activity = {"id": asked.setdefault("activity_id", guru_activity.new_id()), "typed": question,
+                    "spoken": asked.get("spoken", False), "chosen_provider": st.session_state.llm_provider}
+        record_activity("question", **activity)
+        started = time.monotonic()
         history = st.session_state.messages[:-1]
         with st.chat_message("assistant"):
             with st.spinner("Meditating..."):
                 stream = _rag_stream(question, history)
                 first_piece = next(stream, "")
             answer = _show_streamed_answer(first_piece, stream)
+            answered_by = st.session_state.answered_by
+            record_activity("question", **activity, answered_by=answered_by, model=PROVIDER_MODELS.get(answered_by),
+                            seconds=round(time.monotonic() - started, 1),
+                            outcome=guru_activity.question_outcome(answer, _is_error_message(answer)))
             _listen_button(answer)
             note = st.session_state.get("answer_note", "")
             if note:
@@ -973,6 +1021,7 @@ def start_chat(chunks, embeddings, active_game=None, loaded_files=(), loaded_nam
     st.session_state.pdf_warnings = list(warnings)
     st.session_state.messages = []
     st.session_state.choosing_source = False
+    record_activity("open")
 
 
 def _document_label(doc):
@@ -1040,7 +1089,9 @@ def render_library_tab():
     if st.session_state.get("library_open") or query.strip():
         matches = _matching_games(games, query)
         if not matches:
-            st.caption(f"“{query.strip()}” isn't in the library yet. Use the **Upload your own PDF** tab.")
+            record_missing_game(query)
+            noted = " We've noted your search, to see which games to add next." if _is_counted() else ""
+            st.caption(f"“{query.strip()}” isn't in the library yet. Use the **Upload your own PDF** tab.{noted}")
             return
         by_label = {}
         for game in matches:
@@ -1398,17 +1449,22 @@ st.markdown(
 st.caption(f"Active provider: {st.session_state.llm_provider}"
            + (" · 🎤 You can ask by voice, in English. Recordings are sent to Groq to become text; "
               "this app doesn't keep them." if GROQ_API_KEY else ""))
+if DATABASE_URL and not _is_counted():
+    st.caption("🙈 Not counted: what you do here isn't saved in the activity list.")
+elif st.session_state.active_game:
+    st.caption("📝 Your questions, typed or spoken, are saved without your name to help improve the app. "
+               "Please don't include personal details.")
 
 
 def _question_from(submission):
-    """(question, problem) from the chat box: typed text, a recording, or both."""
+    """(question, problem, spoken) from the chat box: typed text, a recording, or both."""
     if not submission:
-        return "", ""
+        return "", "", False
     if isinstance(submission, str):  # no microphone without a Groq key
-        return submission.strip(), ""
+        return submission.strip(), "", False
     typed, recording = submission.text.strip(), submission.audio
     if recording is None:
-        return typed, ""
+        return typed, "", False
     game = st.session_state.active_game
     name = game["title"] if game else st.session_state.get("loaded_name", "")
     st.toast("Listening to your question...", icon="🎤")  # visible wherever the chat is scrolled to
@@ -1416,16 +1472,16 @@ def _question_from(submission):
         spoken = guru_voice.transcribe(GROQ_API_KEY, recording.getvalue(), name,
                                        on_request=lambda: record_daily_usage("Voice", 0))
     except guru_voice.VoiceError as e:
-        return typed, str(e)
-    return f"{typed} {spoken}".strip(), ""
+        return typed, str(e), False
+    return f"{typed} {spoken}".strip(), "", True
 
 
 # Chat input at the main script level so Streamlit keeps it sticky at the bottom.
 # With a Groq key it also has a microphone button.
-query, voice_problem = _question_from(
+query, voice_problem, was_spoken = _question_from(
     st.chat_input("Ask a question about the rules:", accept_audio=bool(GROQ_API_KEY)))
 if query:
-    st.session_state.messages.append({"role": "user", "content": query})
+    st.session_state.messages.append({"role": "user", "content": query, "spoken": was_spoken})
 
 st.html("assets/listen.html", unsafe_allow_javascript=True)  # makes the Listen buttons work
 st.html("assets/chat_scroll.html", unsafe_allow_javascript=True)  # lets the reader scroll up during an answer

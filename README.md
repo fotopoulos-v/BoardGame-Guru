@@ -145,6 +145,14 @@ chat_id = "..."
 
 Publishers and authors can use the "Request removal" link on the start page. Requests appear in the **Removals** view of the admin page, with a Telegram alert that leaves out the email address and the reason. Nothing is removed automatically. Marking a request as handled deletes it, including the email address. This needs the `removal_requests` table: run `python scripts/setup_db.py` once.
 
+### Activity
+
+The **Activity** view of the admin page shows what visitors use: visits, opened games, questions, models, and searches that found no game. It needs the `activity` table: run `python scripts/setup_db.py` once.
+
+A visit is a random number; no names, emails or IP addresses are saved. Questions about library games are saved with no time limit, and a line above the chat says so. You can delete the text of any question. For a visitor's own PDF only the fact that it was used is saved, not the question or the file name. Answers are not saved.
+
+Your own use isn't counted if you open the app with `?uncounted` at the end of its address (the "Back to the app" link on the admin page does this). The app on your computer isn't counted either, unless you set `GURU_COUNT_LOCAL=1` to test it.
+
 ### Adding many rulebooks at once
 
 For batches, put the PDFs in `rulebooks_inbox/` (not kept in git) and run, from the repository root:
