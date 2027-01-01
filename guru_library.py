@@ -4,6 +4,7 @@ No Streamlit here, so scripts can use it too. Every function takes the database 
 """
 
 import hashlib
+from difflib import SequenceMatcher
 from urllib.parse import urlparse
 
 import numpy as np
@@ -272,6 +273,19 @@ def insert_text(conn, document_id, pages, chunks, embeddings):
                 for i, (c, e) in enumerate(zip(chunks, embeddings))
             ],
         )
+
+
+def matching_games(games, query):
+    """Games whose title contains every typed word, allowing small typos ("wingspn")."""
+    words = query.lower().split()
+    if not words:
+        return games
+
+    def word_matches(word, title_words):
+        return any(word in t or SequenceMatcher(None, word, t).ratio() >= 0.75 for t in title_words)
+
+    return [g for g in games
+            if all(word_matches(w, g["title"].lower().replace(":", " ").split()) for w in words)]
 
 
 def list_documents(url):

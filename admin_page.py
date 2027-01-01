@@ -280,6 +280,17 @@ def _add_for_game(bgg_id, title):
     st.session_state.pop("admin_last_added", None)
 
 
+GAMES_PER_PAGE = 20  # the browser needs about half a minute to draw every game at once
+
+
+def _reset_game_count():
+    st.session_state.admin_games_shown = GAMES_PER_PAGE
+
+
+def _show_more_games():
+    st.session_state.admin_games_shown += GAMES_PER_PAGE
+
+
 def _library(url):
     documents = guru_library.list_documents(url)
     if not documents:
@@ -296,7 +307,23 @@ def _library(url):
                f"database size {guru_library.database_size(url)} of 1 GB · "
                f"✅ current · 🗄️ older edition · ⚠️ no source link · hover a game for details")
 
-    for (bgg_id, game, year, thumbnail), docs in by_game.items():
+    # Streamlit forgets a widget that isn't on the page, so the search is kept apart while a game is edited.
+    # Assigned on every run: otherwise the box can come back empty while the list is still filtered.
+    st.session_state.setdefault("admin_games_shown", GAMES_PER_PAGE)
+    st.session_state.admin_library_query = st.session_state.get(
+        "admin_library_query", st.session_state.get("admin_library_kept", ""))
+    query = st.text_input("Search the library", placeholder=f"🔍 Search {len(by_game)} games by name...",
+                          label_visibility="collapsed", key="admin_library_query", on_change=_reset_game_count)
+    st.session_state.admin_library_kept = query
+    matches = guru_library.matching_games([{"title": key[1], "key": key} for key in by_game], query)
+    shown = matches[:st.session_state.admin_games_shown]
+    if not matches:
+        st.info(f"No game in the library matches “{query.strip()}”.")
+    elif len(shown) < len(matches) or query.strip():
+        st.caption(f"Showing {len(shown)} of {len(matches)} games")
+
+    for bgg_id, game, year, thumbnail in (match["key"] for match in shown):
+        docs = by_game[(bgg_id, game, year, thumbnail)]
         with st.container(border=True, key=f"admin_game_{bgg_id}"):
             col_image, col_text, col_add, col_edit = st.columns([1, 9, 2, 2], vertical_alignment="center")
             with col_image:
@@ -313,6 +340,8 @@ def _library(url):
                            help="Add a FAQ, errata, expansion rules... for this game")
             col_edit.button("✏️ Edit", key=f"admin_edit_for_{bgg_id}", on_click=_open_edit, args=(bgg_id,),
                             help="Edit or delete the documents of this game")
+    if len(shown) < len(matches):
+        st.button("Show more", key="admin_more_games", on_click=_show_more_games)
 
 
 def _valid_link(source_url):

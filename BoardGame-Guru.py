@@ -16,7 +16,6 @@ import guru_submissions
 import guru_telegram
 import guru_text
 import guru_voice
-from difflib import SequenceMatcher
 from html import escape
 from PIL import Image
 import requests
@@ -1087,7 +1086,7 @@ def render_library_tab():
 
     # The list stays closed unless the user is searching or asked to browse.
     if st.session_state.get("library_open") or query.strip():
-        matches = _matching_games(games, query)
+        matches = guru_library.matching_games(games, query)
         if not matches:
             record_missing_game(query)
             noted = " We've noted your search, to see which games to add next." if _is_counted() else ""
@@ -1123,19 +1122,6 @@ def _pick_library_game(by_label):
     st.session_state.pop("library_pick", None)
     st.session_state.library_open = False
     st.session_state.library_query = ""
-
-
-def _matching_games(games, query):
-    """Games whose title contains every typed word, allowing small typos ("wingspn")."""
-    words = query.lower().split()
-    if not words:
-        return games
-
-    def word_matches(word, title_words):
-        return any(word in t or SequenceMatcher(None, word, t).ratio() >= 0.75 for t in title_words)
-
-    return [g for g in games
-            if all(word_matches(w, g["title"].lower().replace(":", " ").split()) for w in words)]
 
 
 def render_library_documents(game):
