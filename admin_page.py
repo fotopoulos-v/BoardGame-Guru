@@ -8,6 +8,7 @@ embeddings; the PDF itself is not kept.
 import hmac
 import time
 from collections import defaultdict
+from datetime import datetime
 from html import escape
 from zoneinfo import ZoneInfo
 
@@ -63,6 +64,27 @@ div[class*="st-key-admin_game_"] div[data-testid="stButton"] > button {
     height: 30px !important; min-height: 30px !important;
     padding: 0 6px !important; font-size: 13px !important; justify-content: center !important;
 }
+/* More room than the chat page */
+div[data-testid="stMainBlockContainer"] { max-width: 1040px !important; }
+/* Options as a grid of equal boxes. The Pending list stays a list: its lines are long. */
+div:not(.st-key-admin_pending_pick) > div[data-testid="stRadio"] div[role="radiogroup"] {
+    display: grid !important; grid-template-columns: repeat(auto-fit, minmax(135px, 1fr)); gap: 8px !important; width: 100% !important;
+    align-items: stretch !important;
+}
+div:not(.st-key-admin_pending_pick) > div[data-testid="stRadio"] div[role="radiogroup"] > label {
+    margin: 0 !important; padding: 7px 10px !important; border: 1px solid #6A2B96; border-radius: 8px; cursor: pointer;
+}
+div:not(.st-key-admin_pending_pick) > div[data-testid="stRadio"] div[role="radiogroup"] > label:hover { border-color: #FFB703; }
+div:not(.st-key-admin_pending_pick) > div[data-testid="stRadio"] div[role="radiogroup"] > label:has(input:checked) {
+    border-color: #FFB703; background: #2D1940;
+}
+/* Sign out, Refresh and Delete: at the right edge of the page */
+.st-key-admin_sign_out, .st-key-admin_activity_refresh, div[class*="st-key-admin_erase_"] { width: 100% !important; }
+.st-key-admin_sign_out div[data-testid="stButton"], .st-key-admin_activity_refresh div[data-testid="stButton"],
+div[class*="st-key-admin_erase_"] div[data-testid="stButton"] {
+    display: flex !important; justify-content: flex-end; width: 100% !important;
+}
+.st-key-admin_sign_out p, .st-key-admin_activity_refresh p { white-space: nowrap; }
 /* Activity: plain HTML tables, because Streamlit's own need pyarrow, which fails on Streamlit Cloud */
 .act-totals { display: flex; flex-wrap: wrap; gap: 8px; }
 .act-totals div { flex: 1 1 90px; border: 1px solid #6A2B96; border-radius: 8px; padding: 6px 10px; font-size: 13px; color: #B9A9CC; }
@@ -77,10 +99,13 @@ div[class*="st-key-admin_game_"] div[data-testid="stButton"] > button {
 
 def render(url):
     st.markdown(COMPACT_CSS, unsafe_allow_html=True)
-    col_title, col_back = st.columns([3, 1], vertical_alignment="center")
+    col_title, col_back, col_out = st.columns([5, 2, 1.3], vertical_alignment="center")
     col_title.markdown("<h3 style='color:#FAFAFA; margin:0;'>🛠️ Library admin</h3>", unsafe_allow_html=True)
     col_back.markdown("[← Back to the app](/?uncounted)",
                       help="Opens the app without counting your own use. Bookmark that address to use it every time.")
+    if st.session_state.get("admin_ok") and col_out.button("Sign out", key="admin_sign_out"):
+        st.session_state.pop("admin_ok", None)
+        st.rerun()
 
     if not url:
         st.error("No database is configured. Add [neon] url to the Streamlit secrets.")
@@ -88,14 +113,8 @@ def render(url):
     if not _signed_in():
         return
 
-    col_view, col_out = st.columns([4, 1], vertical_alignment="center")
-    with col_view:
-        view = st.radio("View", [VIEW_ADD, VIEW_LIBRARY, VIEW_PENDING, VIEW_REMOVALS, VIEW_ACTIVITY], horizontal=True,
-                        label_visibility="collapsed", key="admin_view", on_change=_close_edit)
-    with col_out:
-        if st.button("Sign out", key="admin_sign_out"):
-            st.session_state.pop("admin_ok", None)
-            st.rerun()
+    view = st.radio("View", [VIEW_ADD, VIEW_LIBRARY, VIEW_PENDING, VIEW_REMOVALS, VIEW_ACTIVITY], horizontal=True, width="stretch",
+                    label_visibility="collapsed", key="admin_view", on_change=_close_edit)
 
     # Not in the radio's own label: Streamlit resets a radio when one of its labels changes.
     if view != VIEW_PENDING:
@@ -208,7 +227,7 @@ def _add_document(url):
         types = list(guru_library.DOC_TYPES)
         has_rulebook = any(d["doc_type"] == "rulebook" for d in existing)
         doc_type = st.radio("3. Document type", types, index=types.index("faq" if has_rulebook else "rulebook"),
-                            format_func=guru_library.DOC_TYPES.get, horizontal=True)
+                            format_func=guru_library.DOC_TYPES.get, horizontal=True, width="stretch")
         col_title, col_edition = st.columns(2)
         title = col_title.text_input("Title (shown in citations)", placeholder="Empty = the type, e.g. FAQ")
         edition = col_edition.text_input("Edition or version (optional)", placeholder="e.g. 2nd edition, v1.2")
@@ -400,7 +419,7 @@ def _review(url, item):
     with st.form(f"admin_review_{key}"):
         types = list(guru_library.DOC_TYPES)
         doc_type = st.radio("Document type", types, index=types.index(item["doc_type"]),
-                            format_func=guru_library.DOC_TYPES.get, horizontal=True)
+                            format_func=guru_library.DOC_TYPES.get, horizontal=True, width="stretch")
         col_title, col_edition = st.columns(2)
         title = col_title.text_input("Title (shown in citations)", placeholder="Empty = the type, e.g. FAQ")
         edition = col_edition.text_input("Edition or version", value=item["edition"] or "")
@@ -487,13 +506,32 @@ def _show_more_questions():
     st.session_state.admin_questions_shown += QUESTIONS_PER_PAGE
 
 
+def _remember_totals():
+    """Before a refresh: keep what the page showed, to say what is new."""
+    st.session_state.admin_activity_before = st.session_state.get("admin_activity_seen")
+
+
+def _whats_new(period, totals):
+    """'1 new visit, 2 new questions', right after a refresh; otherwise empty."""
+    before = st.session_state.pop("admin_activity_before", None)
+    st.session_state.admin_activity_seen = (period, totals)
+    if not before or before[0] != period:
+        return ""
+    new = [(totals[k] - before[1][k], word) for k, word in (("visits", "visit"), ("questions", "question"))]
+    parts = [f"{n} new {word}{'s' if n > 1 else ''}" for n, word in new if n > 0]
+    return " · " + (f"**{', '.join(parts)}**" if parts else "nothing new") + " since the last update"
+
+
 def _activity(url):
     st.session_state.setdefault("admin_questions_shown", QUESTIONS_PER_PAGE)
-    period = st.radio("Period", list(PERIODS), index=1, horizontal=True, label_visibility="collapsed",
+    period = st.radio("Period", list(PERIODS), index=1, horizontal=True, width="stretch", label_visibility="collapsed",
                       key="admin_activity_period", on_change=_reset_question_count)
+    col_updated, col_refresh = st.columns([4, 1], vertical_alignment="center")
+    col_refresh.button("🔄 Refresh", key="admin_activity_refresh", on_click=_remember_totals)
     days = PERIODS[period]
     data = guru_activity.summary(url, days)
     totals = data["totals"]
+    col_updated.caption(f"Updated at {datetime.now(OWNER_TIMEZONE):%H:%M:%S}{_whats_new(period, totals)}")
     if not totals["questions"] and not data["games"] and not data["searches"] and not totals["visits"]:
         st.info("Nothing recorded in this period yet.")
         return
@@ -597,7 +635,7 @@ def _edit_page(url, bgg_id):
         doc = docs[0]
     else:
         labels = {d["id"]: f"{d['title']} ({guru_library.DOC_TYPES[d['doc_type']]})" for d in docs}
-        doc_id = st.radio("Document to edit", list(labels), format_func=labels.get, horizontal=True,
+        doc_id = st.radio("Document to edit", list(labels), format_func=labels.get, horizontal=True, width="stretch",
                           key=f"admin_pick_doc_{bgg_id}")
         doc = next(d for d in docs if d["id"] == doc_id)
 
@@ -608,7 +646,7 @@ def _edit_page(url, bgg_id):
     with st.form(f"admin_edit_{doc['id']}"):
         types = list(guru_library.DOC_TYPES)
         doc_type = st.radio("Document type", types, index=types.index(doc["doc_type"]),
-                            format_func=guru_library.DOC_TYPES.get, horizontal=True)
+                            format_func=guru_library.DOC_TYPES.get, horizontal=True, width="stretch")
         col_title, col_edition = st.columns(2)
         title = col_title.text_input("Title (shown in citations)", value=doc["title"])
         edition = col_edition.text_input("Edition or version", value=doc["edition"] or "")
